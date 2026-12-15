@@ -54,7 +54,7 @@ target\release\sylva.exe run examples\hello.syl
 
 ## 平台
 
-Windows 是当前主要开发与验证平台。Rust 后端也可在已安装 Rust 工具链的平台上编译宿主目标；Linux、macOS 和 Wasm 还没有专用的目标配置或兼容性承诺。
+Windows 是当前主要开发与验证平台，CI 同时验证 Windows 与 Linux 宿主编译。Sylva 当前不支持 macOS，Wasm 也没有专用的目标配置或兼容性承诺。
 
 ## 项目结构
 

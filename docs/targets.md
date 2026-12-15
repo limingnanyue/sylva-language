@@ -8,7 +8,8 @@
 
 - `x86_64-pc-windows-msvc`：Windows 桌面与后端程序。
 - `x86_64-unknown-linux-gnu`：Linux 服务和工具。
-- `aarch64-apple-darwin`：Apple Silicon macOS。
 - `wasm32-unknown-unknown`：浏览器端程序和基础 DOM 绑定。
+
+macOS 不在当前支持范围或路线图承诺内。
 
 目标名称仅表达规划方向，支持状态需以未来版本的构建文档为准。

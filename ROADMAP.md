@@ -14,8 +14,8 @@
 
 - **编译器**：逐步从 Rust 引导实现过渡到 Sylva 自举，并接入 LLVM/MLIR。
 - **标准库**：核心容器与 IO、系统接口、HTTP、任务调度、数据库和 C FFI。
-- **跨平台**：Linux、macOS、Wasm 和 Windows 的一致构建体验。
-- **桌面与 Web**：跨平台 GUI、DOM、事件和 Canvas 绑定。
+- **跨平台**：在 Windows 优先的基础上完善 Linux 与 Wasm 的构建体验。
+- **桌面与 Web**：Windows GUI、DOM、事件和 Canvas 绑定。
 - **AI 计算**：CPU Tensor、形状检查、自动微分和异构设备后端。
 - **开发工具**：LSP、调试器、Profiler、文档与测试工具。
 

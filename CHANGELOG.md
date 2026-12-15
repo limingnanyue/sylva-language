@@ -15,4 +15,5 @@
 ### 限制
 
 - 编译 Sylva 程序仍依赖本机 Rust 工具链；C 后端需用户提供 C 编译器。
+- 当前不正式支持 macOS；CI 仅验证 Windows 与 Linux 宿主编译。
 - 源码级区域借用检查、`own`、`unsafe`、标准库、Tensor、HTTP、GUI、Wasm 和 LSP 尚未实现。
