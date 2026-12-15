@@ -1,0 +1,12 @@
+[package]
+name = "sylva"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+description = "The Sylva language compiler prototype"
+
+[[bin]]
+name = "sylva"
+path = "src/main.rs"
+
+[dependencies]

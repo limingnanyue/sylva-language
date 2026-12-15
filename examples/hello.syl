@@ -1,0 +1,11 @@
+def add(a: i64, b: i64) -> i64:
+    return a + b
+
+let total = 0
+for i in range(5):
+    total += i
+
+if total >= 10:
+    print(f"sum={total}; add={add(total, 2)}")
+else:
+    print("unexpected")

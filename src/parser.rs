@@ -1,0 +1,486 @@
+use crate::ast::{Expr, ExprKind, FStringPart, Function, Param, Program, Span, Stmt, Type};
+use crate::lexer::{lex, Token, TokenKind};
+
+pub fn parse(source: &str) -> Result<Program, String> {
+    Parser::new(lex(source)?).parse_program()
+}
+
+struct Parser {
+    tokens: Vec<Token>,
+    pos: usize,
+}
+
+impl Parser {
+    fn new(tokens: Vec<Token>) -> Self {
+        Self { tokens, pos: 0 }
+    }
+
+    fn parse_program(mut self) -> Result<Program, String> {
+        let mut functions = Vec::new();
+        let mut statements = Vec::new();
+        self.skip_newlines();
+        while !self.is_eof() {
+            if self.at_name("def") {
+                functions.push(self.parse_function()?);
+            } else {
+                statements.push(self.parse_statement()?);
+            }
+            self.skip_newlines();
+        }
+        Ok(Program {
+            functions,
+            statements,
+        })
+    }
+
+    fn parse_function(&mut self) -> Result<Function, String> {
+        let start = self.expect_name("def")?.span;
+        let (name, _) = self.take_name("???")?;
+        self.expect_symbol("(")?;
+        let mut params = Vec::new();
+        if !self.at_symbol(")") {
+            loop {
+                let (param_name, span) = self.take_name("???")?;
+                let ty = if self.consume_symbol(":") {
+                    Some(self.parse_type()?)
+                } else {
+                    None
+                };
+                params.push(Param {
+                    name: param_name,
+                    ty,
+                    span,
+                });
+                if !self.consume_symbol(",") {
+                    break;
+                }
+            }
+        }
+        self.expect_symbol(")")?;
+        let return_type = if self.consume_symbol("->") {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect_symbol(":")?;
+        let body = self.parse_block()?;
+        Ok(Function {
+            name,
+            params,
+            return_type,
+            body,
+            span: start,
+        })
+    }
+
+    fn parse_type(&mut self) -> Result<Type, String> {
+        let (name, span) = self.take_name("???")?;
+        Type::from_name(&name).ok_or_else(|| self.error_at(span, format!("???? `{name}`")))
+    }
+
+    fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
+        self.expect_kind(|k| matches!(k, TokenKind::Newline), "??")?;
+        self.skip_newlines();
+        self.expect_kind(|k| matches!(k, TokenKind::Indent), "?????")?;
+        let mut body = Vec::new();
+        self.skip_newlines();
+        while !self.at_kind(|k| matches!(k, TokenKind::Dedent | TokenKind::Eof)) {
+            body.push(self.parse_statement()?);
+            self.skip_newlines();
+        }
+        self.expect_kind(|k| matches!(k, TokenKind::Dedent), "?????")?;
+        if body.is_empty() {
+            return Err(self.error("???????"));
+        }
+        Ok(body)
+    }
+
+    fn parse_statement(&mut self) -> Result<Stmt, String> {
+        if self.at_name("let") {
+            return self.parse_let();
+        }
+        if self.at_name("return") {
+            return self.parse_return();
+        }
+        if self.at_name("if") {
+            return self.parse_if();
+        }
+        if self.at_name("while") {
+            return self.parse_while();
+        }
+        if self.at_name("for") {
+            return self.parse_for();
+        }
+        if self.at_name("break") {
+            let t = self.advance().span;
+            return Ok(Stmt::Break(t));
+        }
+        if self.at_name("continue") {
+            let t = self.advance().span;
+            return Ok(Stmt::Continue(t));
+        }
+
+        if let TokenKind::Name(name) = &self.current().kind {
+            if self
+                .peek_kind(1)
+                .is_some_and(|k| matches!(k, TokenKind::Symbol(op) if is_assignment(op)))
+            {
+                let name = name.clone();
+                let span = self.advance().span;
+                let op = match &self.advance().kind {
+                    TokenKind::Symbol(s) => s.clone(),
+                    _ => unreachable!(),
+                };
+                let value = self.parse_expression(0)?;
+                return Ok(Stmt::Assign {
+                    name,
+                    op,
+                    value,
+                    span,
+                });
+            }
+        }
+        Ok(Stmt::Expr(self.parse_expression(0)?))
+    }
+
+    fn parse_let(&mut self) -> Result<Stmt, String> {
+        let span = self.expect_name("let")?.span;
+        self.consume_name("mut");
+        let (name, _) = self.take_name("???")?;
+        let ty = if self.consume_symbol(":") {
+            Some(self.parse_type()?)
+        } else {
+            None
+        };
+        self.expect_symbol("=")?;
+        let value = self.parse_expression(0)?;
+        Ok(Stmt::Let {
+            name,
+            ty,
+            value,
+            span,
+        })
+    }
+
+    fn parse_return(&mut self) -> Result<Stmt, String> {
+        let span = self.expect_name("return")?.span;
+        let value = if self
+            .at_kind(|k| matches!(k, TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof))
+        {
+            None
+        } else {
+            Some(self.parse_expression(0)?)
+        };
+        Ok(Stmt::Return(value, span))
+    }
+
+    fn parse_if(&mut self) -> Result<Stmt, String> {
+        self.expect_name("if")?;
+        let condition = self.parse_expression(0)?;
+        self.expect_symbol(":")?;
+        let first = self.parse_block()?;
+        let mut branches = vec![(condition, first)];
+        while self.at_name("elif") {
+            self.advance();
+            let condition = self.parse_expression(0)?;
+            self.expect_symbol(":")?;
+            branches.push((condition, self.parse_block()?));
+        }
+        let otherwise = if self.consume_name("else") {
+            self.expect_symbol(":")?;
+            Some(self.parse_block()?)
+        } else {
+            None
+        };
+        Ok(Stmt::If {
+            branches,
+            otherwise,
+        })
+    }
+
+    fn parse_while(&mut self) -> Result<Stmt, String> {
+        self.expect_name("while")?;
+        let condition = self.parse_expression(0)?;
+        self.expect_symbol(":")?;
+        let body = self.parse_block()?;
+        Ok(Stmt::While { condition, body })
+    }
+
+    fn parse_for(&mut self) -> Result<Stmt, String> {
+        let span = self.expect_name("for")?.span;
+        let (name, _) = self.take_name("?????")?;
+        self.expect_name("in")?;
+        let (range, _) = self.take_name("range")?;
+        if range != "range" {
+            return Err(self.error("for ??????? range(...)"));
+        }
+        self.expect_symbol("(")?;
+        let first = self.parse_expression(0)?;
+        let (start, end) = if self.consume_symbol(",") {
+            (first, self.parse_expression(0)?)
+        } else {
+            (Expr::new(ExprKind::Int("0".into()), first.span), first)
+        };
+        self.expect_symbol(")")?;
+        self.expect_symbol(":")?;
+        let body = self.parse_block()?;
+        Ok(Stmt::ForRange {
+            name,
+            start,
+            end,
+            body,
+            span,
+        })
+    }
+
+    fn parse_expression(&mut self, min_precedence: u8) -> Result<Expr, String> {
+        let mut left = self.parse_prefix()?;
+        loop {
+            let Some((op, precedence)) = self.current_binary_op() else {
+                break;
+            };
+            if precedence < min_precedence {
+                break;
+            }
+            self.advance();
+            let right = self.parse_expression(precedence + 1)?;
+            let span = left.span;
+            left = Expr::new(
+                ExprKind::Binary {
+                    left: Box::new(left),
+                    op,
+                    right: Box::new(right),
+                },
+                span,
+            );
+        }
+        Ok(left)
+    }
+
+    fn parse_prefix(&mut self) -> Result<Expr, String> {
+        let span = self.current().span;
+        if self.at_name("not") || self.at_symbol("-") || self.at_symbol("+") {
+            let op = self.advance();
+            let op_text = match op.kind {
+                TokenKind::Name(s) | TokenKind::Symbol(s) => s,
+                _ => unreachable!(),
+            };
+            let value = self.parse_expression(7)?;
+            return Ok(Expr::new(
+                ExprKind::Unary {
+                    op: op_text,
+                    value: Box::new(value),
+                },
+                span,
+            ));
+        }
+
+        let token = self.advance();
+        match token.kind {
+            TokenKind::Number(value) => {
+                let is_float = value.contains('.') || value.contains('e') || value.contains('E');
+                Ok(Expr::new(
+                    if is_float {
+                        ExprKind::Float(value)
+                    } else {
+                        ExprKind::Int(value)
+                    },
+                    span,
+                ))
+            }
+            TokenKind::String(value) => Ok(Expr::new(ExprKind::String(value), span)),
+            TokenKind::FString(value) => self.parse_fstring(value, span),
+            TokenKind::Name(name) if name == "true" => Ok(Expr::new(ExprKind::Bool(true), span)),
+            TokenKind::Name(name) if name == "false" => Ok(Expr::new(ExprKind::Bool(false), span)),
+            TokenKind::Name(name) => {
+                if self.consume_symbol("(") {
+                    let mut args = Vec::new();
+                    if !self.at_symbol(")") {
+                        loop {
+                            args.push(self.parse_expression(0)?);
+                            if !self.consume_symbol(",") {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect_symbol(")")?;
+                    Ok(Expr::new(ExprKind::Call { name, args }, span))
+                } else {
+                    Ok(Expr::new(ExprKind::Name(name), span))
+                }
+            }
+            TokenKind::Symbol(symbol) if symbol == "(" => {
+                let expression = self.parse_expression(0)?;
+                self.expect_symbol(")")?;
+                Ok(expression)
+            }
+            other => Err(self.error_at(token.span, format!("???????,???? {other:?}"))),
+        }
+    }
+
+    fn parse_fstring(&self, source: String, span: Span) -> Result<Expr, String> {
+        let chars: Vec<char> = source.chars().collect();
+        let mut parts = Vec::new();
+        let mut text = String::new();
+        let mut pos = 0;
+        while pos < chars.len() {
+            if chars[pos] == '{' && chars.get(pos + 1) == Some(&'{') {
+                text.push('{');
+                pos += 2;
+                continue;
+            }
+            if chars[pos] == '}' && chars.get(pos + 1) == Some(&'}') {
+                text.push('}');
+                pos += 2;
+                continue;
+            }
+            if chars[pos] == '{' {
+                if !text.is_empty() {
+                    parts.push(FStringPart::Text(std::mem::take(&mut text)));
+                }
+                pos += 1;
+                let start = pos;
+                let mut depth = 1usize;
+                while pos < chars.len() && depth > 0 {
+                    if chars[pos] == '{' {
+                        depth += 1;
+                    }
+                    if chars[pos] == '}' {
+                        depth -= 1;
+                        if depth == 0 {
+                            break;
+                        }
+                    }
+                    pos += 1;
+                }
+                if depth != 0 {
+                    return Err(self.error_at(span, "f-string ? `{` ????? `}`"));
+                }
+                let fragment: String = chars[start..pos].iter().collect();
+                if fragment.trim().is_empty() {
+                    return Err(self.error_at(span, "f-string ??????"));
+                }
+                let mut nested = Parser::new(lex(&fragment)?);
+                let expr = nested.parse_expression(0)?;
+                if !nested.at_kind(|k| matches!(k, TokenKind::Newline | TokenKind::Eof)) {
+                    return Err(self.error_at(span, "f-string ?????????"));
+                }
+                parts.push(FStringPart::Value(expr));
+                pos += 1;
+            } else {
+                text.push(chars[pos]);
+                pos += 1;
+            }
+        }
+        if !text.is_empty() {
+            parts.push(FStringPart::Text(text));
+        }
+        Ok(Expr::new(ExprKind::FString(parts), span))
+    }
+
+    fn current_binary_op(&self) -> Option<(String, u8)> {
+        match &self.current().kind {
+            TokenKind::Symbol(op) => match op.as_str() {
+                "==" | "!=" | "<" | "<=" | ">" | ">=" => Some((op.clone(), 3)),
+                "+" | "-" => Some((op.clone(), 4)),
+                "*" | "/" | "//" | "%" | "@" => Some((op.clone(), 5)),
+                _ => None,
+            },
+            TokenKind::Name(op) if op == "or" => Some((op.clone(), 1)),
+            TokenKind::Name(op) if op == "and" => Some((op.clone(), 2)),
+            _ => None,
+        }
+    }
+
+    fn skip_newlines(&mut self) {
+        while self.at_kind(|k| matches!(k, TokenKind::Newline)) {
+            self.advance();
+        }
+    }
+    fn current(&self) -> &Token {
+        self.tokens
+            .get(self.pos)
+            .unwrap_or_else(|| self.tokens.last().unwrap())
+    }
+    fn peek_kind(&self, n: usize) -> Option<&TokenKind> {
+        self.tokens.get(self.pos + n).map(|t| &t.kind)
+    }
+    fn advance(&mut self) -> Token {
+        let t = self.current().clone();
+        if !matches!(t.kind, TokenKind::Eof) {
+            self.pos += 1;
+        }
+        t
+    }
+    fn is_eof(&self) -> bool {
+        self.at_kind(|k| matches!(k, TokenKind::Eof))
+    }
+    fn at_kind(&self, predicate: impl FnOnce(&TokenKind) -> bool) -> bool {
+        predicate(&self.current().kind)
+    }
+    fn at_name(&self, name: &str) -> bool {
+        matches!(&self.current().kind, TokenKind::Name(s) if s == name)
+    }
+    fn at_symbol(&self, symbol: &str) -> bool {
+        matches!(&self.current().kind, TokenKind::Symbol(s) if s == symbol)
+    }
+    fn consume_symbol(&mut self, symbol: &str) -> bool {
+        if self.at_symbol(symbol) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+    fn consume_name(&mut self, name: &str) -> bool {
+        if self.at_name(name) {
+            self.advance();
+            true
+        } else {
+            false
+        }
+    }
+    fn expect_symbol(&mut self, symbol: &str) -> Result<(), String> {
+        if self.consume_symbol(symbol) {
+            Ok(())
+        } else {
+            Err(self.error(format!("?? `{symbol}`")))
+        }
+    }
+    fn expect_name(&mut self, name: &str) -> Result<Token, String> {
+        if self.at_name(name) {
+            Ok(self.advance())
+        } else {
+            Err(self.error(format!("?? `{name}`")))
+        }
+    }
+    fn take_name(&mut self, what: &str) -> Result<(String, Span), String> {
+        let token = self.advance();
+        if let TokenKind::Name(name) = token.kind {
+            Ok((name, token.span))
+        } else {
+            Err(self.error_at(token.span, format!("??{what}")))
+        }
+    }
+    fn expect_kind(
+        &mut self,
+        predicate: impl FnOnce(&TokenKind) -> bool,
+        what: &str,
+    ) -> Result<Token, String> {
+        if predicate(&self.current().kind) {
+            Ok(self.advance())
+        } else {
+            Err(self.error(format!("??{what}")))
+        }
+    }
+    fn error(&self, message: impl AsRef<str>) -> String {
+        self.error_at(self.current().span, message)
+    }
+    fn error_at(&self, span: Span, message: impl AsRef<str>) -> String {
+        format!("{}:{}: {}", span.line, span.column, message.as_ref())
+    }
+}
+
+fn is_assignment(op: &str) -> bool {
+    matches!(op, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "//=")
+}
