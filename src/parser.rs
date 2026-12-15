@@ -413,17 +413,39 @@ impl Parser {
                 pos += 1;
                 let start = pos;
                 let mut depth = 1usize;
+                let mut quote: Option<char> = None;
+                let mut escaped = false;
                 while pos < chars.len() && depth > 0 {
-                    if chars[pos] == '{' {
-                        depth += 1;
-                    }
-                    if chars[pos] == '}' {
-                        depth -= 1;
-                        if depth == 0 {
-                            break;
+                    let ch = chars[pos];
+                    if let Some(active_quote) = quote {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == active_quote {
+                            quote = None;
                         }
+                        pos += 1;
+                        continue;
                     }
-                    pos += 1;
+                    match ch {
+                        '\'' | '"' => {
+                            quote = Some(ch);
+                            pos += 1;
+                        }
+                        '{' => {
+                            depth += 1;
+                            pos += 1;
+                        }
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                            pos += 1;
+                        }
+                        _ => pos += 1,
+                    }
                 }
                 if depth != 0 {
                     return Err(self.error_at(span, "f-string 中 `{` 没有对应的 `}`"));

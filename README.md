@@ -2,9 +2,9 @@
 
 **Read and write like Python, control like Rust, run like C++.**
 
-Sylva 是一门 Windows 优先的静态编译语言。v0.1.0 提供可独立使用的 Windows x64 工具链：解压后即可检查、编译并运行 Sylva 程序，生成原生 `.exe` 与 PDB 调试符号，无需另外安装 Rust、Cargo 或 Visual Studio。
+Sylva 是一门 Windows 优先的静态编译语言。v0.1.1 提供可独立使用的 Windows x64 工具链：解压后即可检查、编译并运行 Sylva 程序，生成原生 `.exe` 与 PDB 调试符号，无需另外安装 Rust、Cargo 或 Visual Studio。
 
-## v0.1.0 已实现
+## v0.1.1 已实现
 
 - 缩进敏感语法、`#` 行注释、可嵌套 `/* ... */` 块注释与 UTF-8/BOM 源码。
 - `i32`、`i64`、`u32`、`u64`、`f32`、`f64`、`bool`、`string`、`void` 类型，以及 `&T` / `&mut T` 引用。
@@ -18,11 +18,11 @@ Sylva 是一门 Windows 优先的静态编译语言。v0.1.0 提供可独立使�
 
 ## 下载与使用
 
-Windows x64 用户请前往 [v0.1.0 Release](https://github.com/limingnanyue/sylva-language/releases/tag/v0.1.0) 下载：
+Windows x64 用户请前往 [v0.1.1 Release](https://github.com/limingnanyue/sylva-language/releases/tag/v0.1.1) 下载：
 
-- `sylva-0.1.0-windows-x64.zip`：独立可用的编译器与内置编译工具链。
-- `sylva-0.1.0-windows-x64.zip.sha256`：压缩包 SHA-256 校验值。
-- `sylva-0.1.0-source.zip` / `.tar.gz`：对应版本的源码归档。
+- `sylva-0.1.1-windows-x64.zip`：独立可用的编译器与内置编译工具链。
+- `sylva-0.1.1-windows-x64.zip.sha256`：压缩包 SHA-256 校验值。
+- `sylva-0.1.1-source.zip` / `.tar.gz`：对应版本的源码归档。
 
 解压后无需安装步骤，在解压目录打开终端即可：
 

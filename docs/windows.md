@@ -1,10 +1,10 @@
 # Windows 使用与开发说明
 
-Windows x64 是 Sylva v0.1.0 的一等支持平台。GitHub Release 提供解压即用的 `sylva-0.1.0-windows-x64.zip`。
+Windows x64 是 Sylva v0.1.1 的一等支持平台。GitHub Release 提供解压即用的 `sylva-0.1.1-windows-x64.zip`。
 
 ## 终端用户：使用发布包
 
-1. 下载并校验 `sylva-0.1.0-windows-x64.zip` 及其 `.sha256` 文件。
+1. 下载并校验 `sylva-0.1.1-windows-x64.zip` 及其 `.sha256` 文件。
 2. 解压到任意包含普通字符或 Unicode/空格路径的目录。
 3. 在该目录打开 PowerShell 或命令提示符：
 
@@ -27,8 +27,8 @@ Windows x64 是 Sylva v0.1.0 的一等支持平台。GitHub Release 提供解压
 校验压缩包：
 
 ```powershell
-Get-FileHash .\sylva-0.1.0-windows-x64.zip -Algorithm SHA256
-Get-Content .\sylva-0.1.0-windows-x64.zip.sha256
+Get-FileHash .\sylva-0.1.1-windows-x64.zip -Algorithm SHA256
+Get-Content .\sylva-0.1.1-windows-x64.zip.sha256
 ```
 
 ## 从源码构建编译器
@@ -60,7 +60,7 @@ Windows 下 `.cargo/config.toml` 默认使用 `+crt-static` 静态链接 C 运�
 .\sylva.exe build .\examples\hello.syl --cc cl -o .\hello-c.exe
 ```
 
-支持 `cl.exe`、`clang-cl.exe` 及类 Unix `clang`/`gcc` 参数形式。C 后端是 v0.1 的辅助能力，默认 Rust 后端才是发布包的主路径；C 后端尚未进行不同编译器版本之间的完整语义一致性认证。
+支持 `cl.exe`、`clang-cl.exe` 及类 Unix `clang`/`gcc` 参数形式。C 后端是 v0.1 的辅助能力，默认 Rust 后端才是发布包的主路径；C 后端尚未进行不同编译器版本之间的完整语义一致性认证，并沿用 C 编译器对函数实参/二元操作数的求值顺序。涉及同一变量副作用且依赖顺序的程序请使用默认 Rust 后端。
 
 ## 已知平台边界
 

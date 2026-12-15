@@ -3,6 +3,7 @@ use crate::literal::{
     float_literal_text, is_float_literal, is_integer_literal, signed_integer_literal,
 };
 use crate::semantic::{numeric_promotion, CheckedProgram};
+use std::cell::Cell;
 
 const WINDOWS_RUNTIME: &str = r####"#![no_std]
 #![no_main]
@@ -344,6 +345,7 @@ pub fn generate_rust(checked: &CheckedProgram) -> Result<String, String> {
     let emitter = Emitter {
         checked,
         return_type: None,
+        temp_counter: Cell::new(0),
     };
     if cfg!(windows) {
         out.push_str("#[no_mangle]\npub extern \"system\" fn mainCRTStartup() -> ! {\n");
@@ -391,6 +393,7 @@ fn emit_function(
     let emitter = Emitter {
         checked,
         return_type: Some(return_type.clone()),
+        temp_counter: Cell::new(0),
     };
     emitter.statements(out, &function.body, 1)?;
     if *return_type != Type::Void {
@@ -407,6 +410,7 @@ fn emit_function(
 struct Emitter<'a> {
     checked: &'a CheckedProgram,
     return_type: Option<Type>,
+    temp_counter: Cell<usize>,
 }
 
 impl Emitter<'_> {
@@ -724,46 +728,45 @@ impl Emitter<'_> {
         self.ref_expr(argument, target)
     }
 
+    fn fresh_temp(&self) -> String {
+        let index = self.temp_counter.get();
+        self.temp_counter.set(index + 1);
+        format!("sv_tmp_{index}")
+    }
+
     fn print_expr(&self, args: &[Expr]) -> Result<String, String> {
         if let [Expr {
             kind: ExprKind::FString(parts),
             ..
         }] = args
         {
-            let (format, values) = self.format_parts(parts)?;
-            return Ok(format!(
-                "sv_println(&format!({}{}))",
-                rust_string(&format),
-                format_args(values)
-            ));
+            let formatted = self.format_expr(parts)?;
+            return Ok(format!("sv_println(&{formatted})"));
         }
         if args.is_empty() {
             return Ok("sv_println(\"\")".into());
         }
         let format = (0..args.len()).map(|_| "{}").collect::<Vec<_>>().join(" ");
-        let values = args
-            .iter()
-            .map(|arg| self.expr(arg))
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(format!(
-            "sv_println(&format!({}, {}))",
+        let mut bindings = Vec::new();
+        let mut names = Vec::new();
+        for arg in args {
+            let name = self.fresh_temp();
+            let expression = self.expr(arg)?;
+            names.push(name.clone());
+            bindings.push((name, expression));
+        }
+        let tail = format!(
+            "sv_println(&format!({}, {}));",
             rust_string(&format),
-            values.join(", ")
-        ))
+            names.join(", ")
+        );
+        Ok(block_expression(&bindings, tail))
     }
 
     fn format_expr(&self, parts: &[FStringPart]) -> Result<String, String> {
-        let (format, values) = self.format_parts(parts)?;
-        Ok(format!(
-            "format!({}{})",
-            rust_string(&format),
-            format_args(values)
-        ))
-    }
-
-    fn format_parts(&self, parts: &[FStringPart]) -> Result<(String, Vec<String>), String> {
         let mut format = String::new();
-        let mut values = Vec::new();
+        let mut bindings = Vec::new();
+        let mut names = Vec::new();
         for part in parts {
             match part {
                 FStringPart::Text(text) => {
@@ -776,11 +779,15 @@ impl Emitter<'_> {
                 }
                 FStringPart::Value(value) => {
                     format.push_str("{}");
-                    values.push(self.expr(value)?);
+                    let name = self.fresh_temp();
+                    let expression = self.expr(value)?;
+                    names.push(name.clone());
+                    bindings.push((name, expression));
                 }
             }
         }
-        Ok((format, values))
+        let tail = format!("format!({}{})", rust_string(&format), format_args(names));
+        Ok(block_expression(&bindings, tail))
     }
 
     fn coerce(
@@ -800,6 +807,19 @@ impl Emitter<'_> {
         }
         Err(format!("内部错误：无法从 {source} 转换到 {target}"))
     }
+}
+
+fn block_expression(bindings: &[(String, String)], tail: String) -> String {
+    if bindings.is_empty() {
+        return tail;
+    }
+    let mut out = String::from("{ ");
+    for (name, expression) in bindings {
+        out.push_str(&format!("let {name} = {expression}; "));
+    }
+    out.push_str(&tail);
+    out.push_str(" }");
+    out
 }
 
 fn format_args(values: Vec<String>) -> String {

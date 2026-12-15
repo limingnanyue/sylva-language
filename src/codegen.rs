@@ -561,14 +561,7 @@ fn integer_literal_c(expression: &Expr) -> Result<String, String> {
         Type::I64 if value == i64::MIN as i128 => Ok("INT64_MIN".into()),
         Type::I32 | Type::I64 => Ok(format!("(({})({value}LL))", c_type(ty))),
         Type::U32 | Type::U64 => Ok(format!("(({})({value}ULL))", c_type(ty))),
-        Type::F32 | Type::F64 => {
-            let literal = if value < 0 {
-                format!("({value}LL)")
-            } else {
-                format!("({value}ULL)")
-            };
-            Ok(format!("(({})({literal}))", c_type(ty)))
-        }
+        Type::F32 | Type::F64 => Ok(format!("(({})({value}.0))", c_type(ty))),
         _ => Err(format!("内部错误：整数常量类型为 {ty}")),
     }
 }

@@ -229,6 +229,27 @@ print(a, b, factorial(5))
 }
 
 #[test]
+fn print_and_fstring_evaluate_arguments_left_to_right() {
+    let project = TempProject::new();
+    let program = r#"
+def bump(p: &mut i64) -> i64:
+    *p += 1
+    return *p
+
+let x = 0
+print(bump(&mut x), x)
+let message = f"{bump(&mut x)}:{x}"
+print(message, x)
+print(bump(&mut x), bump(&mut x), x)
+let total = bump(&mut x) + x
+print(total)
+"#;
+    let (output, _) = run_program(&project, program);
+    let lines: Vec<&str> = output.lines().collect();
+    assert_eq!(&lines[lines.len() - 4..], ["1 1", "2:2 2", "3 4 4", "10"]);
+}
+
+#[test]
 fn run_supports_raw_strings_fstrings_percent_text_and_unicode() {
     let project = TempProject::new();
     let program = r##"
@@ -239,6 +260,7 @@ print(msg)
 let s = f"{{literal}} {1.5}"
 print(s, true, false)
 print(f"half={1 / 2}")
+print(f"{'{'}-{'}'}", f"{'a}b'}")
 let raw = r#"line\n {name}"#
 print(raw)
 print("abc" < "abd", "中文" == "中文", 100 % 7, 17 // 5)
@@ -246,11 +268,12 @@ print("abc" < "abd", "中文" == "中文", 100 % 7, 17 // 5)
     let (output, _) = run_program(&project, program);
     let lines: Vec<&str> = output.lines().collect();
     assert_eq!(
-        &lines[lines.len() - 5..],
+        &lines[lines.len() - 6..],
         [
             "100% 世界: 43",
             "{literal} 1.5 true false",
             "half=0.5",
+            "{-} a}b",
             r"line\n {name}",
             "true true 2 3",
         ]
