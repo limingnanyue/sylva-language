@@ -1,6 +1,8 @@
 mod ast;
+mod borrow;
 mod codegen;
 mod lexer;
+mod literal;
 mod parser;
 mod rust_codegen;
 mod semantic;
@@ -9,6 +11,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static BUILD_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn main() -> ExitCode {
     match run_cli(env::args().skip(1).collect()) {
@@ -29,6 +34,10 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         print_usage();
         return Ok(());
     }
+    if command == "--version" || command == "-V" || command == "version" {
+        println!("sylva {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
     let source = args
         .get(1)
         .filter(|arg| !arg.starts_with('-'))
@@ -39,9 +48,13 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
     let program = parser::parse(&text).map_err(|e| format!("{}: {e}", source_path.display()))?;
     let checked =
         semantic::check(program).map_err(|e| format!("{}: {e}", source_path.display()))?;
+    borrow::check(&checked).map_err(|e| format!("{}: {e}", source_path.display()))?;
 
     match command {
         "check" => {
+            if let Some(extra) = args.get(2) {
+                return Err(format!("`check` 不支持参数 `{extra}`"));
+            }
             println!(
                 "检查通过：{} 个函数，静态类型校验完成",
                 checked.program.functions.len()
@@ -54,9 +67,16 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
                 return Err("`run` 不支持 `--emit-c`；请使用 `build --emit-c` 导出 C 源码".into());
             }
             let output = build_command(&source_path, &checked, &args[2..])?;
-            let status = Command::new(&output)
+            let executable = if output.is_absolute() {
+                output
+            } else {
+                env::current_dir()
+                    .map_err(|e| format!("无法获取当前目录：{e}"))?
+                    .join(output)
+            };
+            let status = Command::new(&executable)
                 .status()
-                .map_err(|e| format!("无法启动 {}：{e}", output.display()))?;
+                .map_err(|e| format!("无法启动 {}：{e}", executable.display()))?;
             if !status.success() {
                 return Err(format!(
                     "Sylva 程序退出，状态码 {}",
@@ -108,25 +128,32 @@ fn build_command(
     let c_compiler = compiler
         .or_else(|| env::var("SYLVA_CC").ok())
         .or_else(|| env::var("CC").ok());
+    let using_c_backend = c_compiler.is_some();
     let (status, temp_file) = if let Some(requested) = c_compiler {
         let compiler = find_compiler(requested)?;
         let c_file = env::temp_dir().join(format!(
             "sylva_{}_{}.c",
             std::process::id(),
-            unique_suffix()
+            unique_build_id()
         ));
+        if cfg!(windows) {
+            let _ = fs::remove_file(output.with_extension("pdb"));
+        }
         fs::write(&c_file, codegen::generate_c(checked)?)
             .map_err(|e| format!("无法写入临时 C 源码：{e}"))?;
         let status = invoke_compiler(&compiler, &c_file, &output)
             .map_err(|e| format!("{e}；生成的 C 源码保留在 {}", c_file.display()))?;
         (status, c_file)
     } else {
-        let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+        let rustc = find_rustc()?;
         let rust_file = env::temp_dir().join(format!(
             "sylva_{}_{}.rs",
             std::process::id(),
-            unique_suffix()
+            unique_build_id()
         ));
+        if cfg!(windows) {
+            let _ = fs::remove_file(output.with_extension("pdb"));
+        }
         fs::write(&rust_file, rust_codegen::generate_rust(checked)?)
             .map_err(|e| format!("无法写入临时 Rust 源码：{e}"))?;
         let status = invoke_rustc(&rustc, &rust_file, &output)
@@ -135,7 +162,7 @@ fn build_command(
     };
     if !status.success() {
         return Err(format!(
-            "本机编译器退出，状态码 {}；生成源码保留在 {}",
+            "后端编译器退出，状态码 {}；生成源码保留在 {}",
             status
                 .code()
                 .map_or_else(|| "未知".into(), |c| c.to_string()),
@@ -148,6 +175,12 @@ fn build_command(
         let pdb = output.with_extension("pdb");
         if pdb.exists() {
             println!("已生成调试符号：{}", pdb.display());
+        } else if !using_c_backend {
+            return Err(format!(
+                "已生成 {}，但未找到预期的 PDB 调试符号 {}",
+                output.display(),
+                pdb.display()
+            ));
         }
     }
     Ok(output)
@@ -175,8 +208,97 @@ fn find_compiler(executable: String) -> Result<Compiler, String> {
     }
 }
 
+fn find_rustc() -> Result<PathBuf, String> {
+    if let Ok(configured) = env::var("SYLVA_RUSTC") {
+        if !configured.trim().is_empty() {
+            return Ok(PathBuf::from(configured));
+        }
+    }
+    if let Ok(executable) = env::current_exe() {
+        if let Some(parent) = executable.parent() {
+            let portable = parent.join("tools").join("bin").join(if cfg!(windows) {
+                "rustc.exe"
+            } else {
+                "rustc"
+            });
+            if portable.is_file() {
+                return Ok(portable);
+            }
+        }
+    }
+    if let Ok(configured) = env::var("RUSTC") {
+        if !configured.trim().is_empty() {
+            return Ok(PathBuf::from(configured));
+        }
+    }
+    Ok(PathBuf::from(if cfg!(windows) {
+        "rustc.exe"
+    } else {
+        "rustc"
+    }))
+}
+
+fn find_rust_lld(rustc: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if let Ok(configured) = env::var("SYLVA_RUST_LLD") {
+        let configured = PathBuf::from(configured);
+        if configured.is_file() {
+            return Some(configured);
+        }
+    }
+    if let Some(parent) = rustc
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+    {
+        let sibling = parent.join("rust-lld.exe");
+        if sibling.is_file() {
+            return Some(sibling);
+        }
+    }
+    let sysroot_output = Command::new(rustc)
+        .arg("--print")
+        .arg("sysroot")
+        .output()
+        .ok()?;
+    if !sysroot_output.status.success() {
+        return None;
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_output.stdout).trim());
+    let mut candidates = vec![
+        sysroot.join("bin").join("rust-lld.exe"),
+        sysroot
+            .join("lib")
+            .join("rustlib")
+            .join("x86_64-pc-windows-msvc")
+            .join("bin")
+            .join("rust-lld.exe"),
+    ];
+    if let Ok(verbose) = Command::new(rustc).arg("-vV").output() {
+        if verbose.status.success() {
+            let text = String::from_utf8_lossy(&verbose.stdout);
+            if let Some(host) = text
+                .lines()
+                .find_map(|line| line.strip_prefix("host: "))
+                .map(str::trim)
+            {
+                candidates.push(
+                    sysroot
+                        .join("lib")
+                        .join("rustlib")
+                        .join(host)
+                        .join("bin")
+                        .join("rust-lld.exe"),
+                );
+            }
+        }
+    }
+    candidates.into_iter().find(|candidate| candidate.is_file())
+}
+
 fn invoke_rustc(
-    rustc: &str,
+    rustc: &Path,
     source: &Path,
     output: &Path,
 ) -> Result<std::process::ExitStatus, String> {
@@ -184,16 +306,38 @@ fn invoke_rustc(
         fs::create_dir_all(parent)
             .map_err(|e| format!("无法创建输出目录 {}：{e}", parent.display()))?;
     }
-    let result = Command::new(rustc)
+    let mut command = Command::new(rustc);
+    command
         .arg("--edition=2021")
+        .arg("--crate-type=bin")
         .arg("-g")
         .arg("-C")
         .arg("opt-level=2")
+        .arg("-C")
+        .arg("panic=abort");
+    if cfg!(windows) {
+        let lld = find_rust_lld(rustc).ok_or_else(|| {
+            "找不到 rust-lld.exe；请设置 SYLVA_RUST_LLD，或使用内置工具链的 Windows 发布包"
+                .to_string()
+        })?;
+        command
+            .arg("-C")
+            .arg(format!("linker={}", lld.display()))
+            .arg("-C")
+            .arg("link-arg=/nodefaultlib")
+            .arg("-C")
+            .arg("link-arg=/entry:mainCRTStartup")
+            .arg("-C")
+            .arg("link-arg=/subsystem:console")
+            .arg("-C")
+            .arg("link-arg=/debug");
+    }
+    let result = command
         .arg(source)
         .arg("-o")
         .arg(output)
         .output()
-        .map_err(|e| format!("无法启动 Rust 编译器 `{rustc}`：{e}"))?;
+        .map_err(|e| format!("无法启动 Rust 编译器 `{}`：{e}", rustc.display()))?;
     if !result.stdout.is_empty() {
         print!("{}", String::from_utf8_lossy(&result.stdout));
     }
@@ -244,19 +388,11 @@ fn invoke_compiler(
             command
                 .arg(format!("/Fd:{}", compiler_pdb.display()))
                 .arg(c_file);
-            if matches!(compiler.kind, CompilerKind::Msvc) {
-                command
-                    .arg("/link")
-                    .arg("/DEBUG")
-                    .arg("/INCREMENTAL:NO")
-                    .arg(format!("/PDB:{}", pdb.display()));
-            } else {
-                command
-                    .arg("/link")
-                    .arg("/DEBUG")
-                    .arg("/INCREMENTAL:NO")
-                    .arg(format!("/PDB:{}", pdb.display()));
-            }
+            command
+                .arg("/link")
+                .arg("/DEBUG")
+                .arg("/INCREMENTAL:NO")
+                .arg(format!("/PDB:{}", pdb.display()));
         }
         CompilerKind::Clang => {
             command
@@ -304,11 +440,16 @@ fn default_output(source: &Path) -> PathBuf {
         source.with_extension("out")
     }
 }
-fn unique_suffix() -> u128 {
-    std::time::SystemTime::now()
+fn unique_build_id() -> String {
+    let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos())
+        .map_or(0, |d| d.as_nanos());
+    let counter = BUILD_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{stamp}_{counter}")
 }
 fn print_usage() {
-    println!("Sylva 0.1 编译器原型\n\n用法：\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认通过 Rust 编译器生成原生程序；--cc 指定 C 编译器后使用 C 后端。Windows 下默认开启调试信息。\n支持：i64/f64/bool/string、函数、if/elif/else、while、range 循环、print 与 f-string。");
+    println!(
+        "Sylva {version} — Read and write like Python, control like Rust, run like C++.\n\n用法：\n  sylva --version\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认使用随附或本机的 Rust 后端生成原生程序；指定 `--cc` 后使用可选 C11 后端。\nWindows x64 默认生成 .exe 和 PDB 调试符号；发布版无需单独安装 Rust 或 MSVC。\n支持：i32/i64/u32/u64/f32/f64/bool/string、引用与借用检查、函数、if/elif/else、while、range（含步长）、print、f-string 和 raw string。",
+        version = env!("CARGO_PKG_VERSION")
+    );
 }

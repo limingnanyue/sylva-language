@@ -1,12 +1,54 @@
-use crate::ast::{Expr, ExprKind, FStringPart, Function, Stmt, Type};
-use crate::semantic::CheckedProgram;
+use crate::ast::{AssignTarget, Expr, ExprKind, FStringPart, Function, Stmt, Type};
+use crate::literal::{
+    float_literal_text, is_float_literal, is_integer_literal, signed_integer_literal,
+};
+use crate::semantic::{numeric_promotion, CheckedProgram};
+
+const C_RUNTIME: &str = r#"#include <inttypes.h>
+#include <stdarg.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_MSC_VER)
+#pragma warning(disable: 4100 4307)
+#endif
+
+#if defined(__GNUC__)
+#define SV_MAYBE_UNUSED __attribute__((unused))
+#else
+#define SV_MAYBE_UNUSED
+#endif
+
+static SV_MAYBE_UNUSED char *sv_format(const char *format, ...) {
+    va_list args;
+    va_list copy;
+    va_start(args, format);
+    va_copy(copy, args);
+    int needed = vsnprintf(NULL, 0, format, copy);
+    va_end(copy);
+    if (needed < 0) {
+        fputs("Sylva runtime error: string formatting failed\n", stderr);
+        exit(1);
+    }
+    char *buffer = (char *)malloc((size_t)needed + 1);
+    if (buffer == NULL) {
+        fputs("Sylva runtime error: out of memory\n", stderr);
+        exit(1);
+    }
+    vsnprintf(buffer, (size_t)needed + 1, format, args);
+    va_end(args);
+    return buffer;
+}
+
+"#;
 
 pub fn generate_c(checked: &CheckedProgram) -> Result<String, String> {
-    let mut out = String::from(
-        "#include <stdbool.h>\n#include <stdint.h>\n#include <stdio.h>\n#include <string.h>\n\n",
-    );
+    let mut out = String::from(C_RUNTIME);
     for function in &checked.program.functions {
-        out.push_str(&function_signature(function, checked, true));
+        out.push_str(&function_signature(function, checked));
         out.push_str(";\n");
     }
     if !checked.program.functions.is_empty() {
@@ -17,38 +59,34 @@ pub fn generate_c(checked: &CheckedProgram) -> Result<String, String> {
         out.push('\n');
     }
     out.push_str("int main(void) {\n");
-    emit_statements(&mut out, &checked.program.statements, 1, checked)?;
+    let emitter = CEmitter {
+        checked,
+        return_type: None,
+    };
+    emitter.statements(&mut out, &checked.program.statements, 1)?;
     out.push_str("    return 0;\n}\n");
     Ok(out)
 }
 
-fn function_signature(function: &Function, checked: &CheckedProgram, prototype: bool) -> String {
-    let ret = checked
-        .function_types
-        .get(&function.name)
-        .map(|(_, ret)| ret.clone())
-        .unwrap_or(Type::I64);
+fn function_signature(function: &Function, checked: &CheckedProgram) -> String {
+    let (param_types, return_type) = &checked.function_types[&function.name];
     let params = function
         .params
         .iter()
         .enumerate()
-        .map(|(i, p)| {
-            let ty = checked
-                .function_types
-                .get(&function.name)
-                .and_then(|(types, _)| types.get(i))
-                .cloned()
-                .unwrap_or(Type::I64);
-            format!("{} {}", ty.c_name(), c_ident(&p.name))
-        })
+        .map(|(index, param)| format!("{} {}", c_type(&param_types[index]), c_ident(param.binding)))
         .collect::<Vec<_>>();
     let args = if params.is_empty() {
         "void".to_string()
     } else {
         params.join(", ")
     };
-    let _ = prototype;
-    format!("{} {}({})", ret.c_name(), c_function(&function.name), args)
+    format!(
+        "{} {}({})",
+        c_type(return_type),
+        c_function(&function.name),
+        args
+    )
 }
 
 fn emit_function(
@@ -56,350 +94,538 @@ fn emit_function(
     function: &Function,
     checked: &CheckedProgram,
 ) -> Result<(), String> {
-    let signature = function_signature(function, checked, false);
-    out.push_str(&signature);
+    out.push_str(&function_signature(function, checked));
     out.push_str(" {\n");
-    emit_statements(out, &function.body, 1, checked)?;
     let return_type = checked.function_types[&function.name].1.clone();
-    if return_type != Type::Void {
-        line(out, 1, "return 0;");
-    }
+    let emitter = CEmitter {
+        checked,
+        return_type: Some(return_type.clone()),
+    };
+    emitter.statements(out, &function.body, 1)?;
     out.push_str("}\n");
     Ok(())
 }
 
-fn emit_statements(
-    out: &mut String,
-    statements: &[Stmt],
-    depth: usize,
-    checked: &CheckedProgram,
-) -> Result<(), String> {
-    for statement in statements {
-        emit_statement(out, statement, depth, checked)?;
-    }
-    Ok(())
+struct CEmitter<'a> {
+    checked: &'a CheckedProgram,
+    return_type: Option<Type>,
 }
 
-fn emit_statement(
-    out: &mut String,
-    statement: &Stmt,
-    depth: usize,
-    checked: &CheckedProgram,
-) -> Result<(), String> {
-    match statement {
-        Stmt::Let {
-            name, ty, value, ..
-        } => {
-            let value_type = ty.clone().or_else(|| value.ty.clone()).unwrap_or(Type::I64);
-            line(
-                out,
-                depth,
-                &format!(
-                    "{} {} = {};",
-                    value_type.c_name(),
-                    c_ident(name),
-                    emit_expr(value, checked)?
-                ),
-            );
+impl CEmitter<'_> {
+    fn statements(
+        &self,
+        out: &mut String,
+        statements: &[Stmt],
+        depth: usize,
+    ) -> Result<(), String> {
+        for statement in statements {
+            self.statement(out, statement, depth)?;
         }
-        Stmt::Assign {
-            name, op, value, ..
-        } => {
-            let c_op = match op.as_str() {
-                "//=" => "/=",
-                _ => op.as_str(),
-            };
-            line(
-                out,
-                depth,
-                &format!("{} {} {};", c_ident(name), c_op, emit_expr(value, checked)?),
-            );
-        }
-        Stmt::Expr(expr) => line(out, depth, &format!("{};", emit_expr(expr, checked)?)),
-        Stmt::Return(value, _) => {
-            if let Some(value) = value {
+        Ok(())
+    }
+
+    fn statement(&self, out: &mut String, statement: &Stmt, depth: usize) -> Result<(), String> {
+        match statement {
+            Stmt::Let {
+                binding, ty, value, ..
+            } => {
+                let declared = ty
+                    .clone()
+                    .or_else(|| value.ty.clone())
+                    .ok_or_else(|| "内部错误：let 缺少类型信息".to_string())?;
+                let initializer = emit_coerced(value, &declared, self.checked)?;
                 line(
                     out,
                     depth,
-                    &format!("return {};", emit_expr(value, checked)?),
+                    &format!(
+                        "{} {} = {initializer};",
+                        c_type(&declared),
+                        c_ident(*binding)
+                    ),
                 );
-            } else {
-                line(out, depth, "return;");
             }
-        }
-        Stmt::If {
-            branches,
-            otherwise,
-        } => {
-            for (index, (condition, body)) in branches.iter().enumerate() {
-                let keyword = if index == 0 { "if" } else { "else if" };
-                line(
-                    out,
-                    depth,
-                    &format!("{keyword} ({}) {{", emit_expr(condition, checked)?),
-                );
-                emit_statements(out, body, depth + 1, checked)?;
-                line(out, depth, "}");
-            }
-            if let Some(body) = otherwise {
-                if branches.is_empty() {
-                    line(out, depth, "{");
-                } else {
-                    line(out, depth, "else {");
+            Stmt::Assign {
+                target, op, value, ..
+            } => {
+                let operator = if op == "//=" { "/=" } else { op.as_str() };
+                match target {
+                    AssignTarget::Name { binding, .. } => {
+                        let target_type = self.binding(*binding)?.ty.clone();
+                        let rhs = emit_coerced(value, &target_type, self.checked)?;
+                        line(
+                            out,
+                            depth,
+                            &format!("{} {operator} {rhs};", c_ident(*binding)),
+                        );
+                    }
+                    AssignTarget::Deref(inner) => {
+                        let Some(ref_id) = inner.binding else {
+                            return Err("内部错误：解引用赋值缺少引用绑定".into());
+                        };
+                        let ref_info = self.binding(ref_id)?;
+                        let Type::Ref {
+                            inner: target_type, ..
+                        } = &ref_info.ty
+                        else {
+                            return Err("内部错误：解引用目标不是引用类型".into());
+                        };
+                        let rhs = emit_coerced(value, target_type, self.checked)?;
+                        line(
+                            out,
+                            depth,
+                            &format!("(*{}) {operator} {rhs};", c_ident(ref_id)),
+                        );
+                    }
                 }
-                emit_statements(out, body, depth + 1, checked)?;
+            }
+            Stmt::Expr(expression) => {
+                line(
+                    out,
+                    depth,
+                    &format!("{};", emit_expr(expression, self.checked)?),
+                );
+            }
+            Stmt::Return(value, _) => {
+                if let Some(value) = value {
+                    let target = self
+                        .return_type
+                        .as_ref()
+                        .ok_or_else(|| "内部错误：return 缺少函数返回类型".to_string())?;
+                    let rendered = emit_coerced(value, target, self.checked)?;
+                    line(out, depth, &format!("return {rendered};"));
+                } else {
+                    line(out, depth, "return;");
+                }
+            }
+            Stmt::If {
+                branches,
+                otherwise,
+            } => {
+                for (index, (condition, body)) in branches.iter().enumerate() {
+                    let keyword = if index == 0 { "if" } else { "else if" };
+                    line(
+                        out,
+                        depth,
+                        &format!("{keyword} ({}) {{", emit_expr(condition, self.checked)?),
+                    );
+                    self.statements(out, body, depth + 1)?;
+                    line(out, depth, "}");
+                }
+                if let Some(body) = otherwise {
+                    line(out, depth, "else {");
+                    self.statements(out, body, depth + 1)?;
+                    line(out, depth, "}");
+                }
+            }
+            Stmt::While { condition, body } => {
+                line(
+                    out,
+                    depth,
+                    &format!("while ({}) {{", emit_expr(condition, self.checked)?),
+                );
+                self.statements(out, body, depth + 1)?;
                 line(out, depth, "}");
             }
+            Stmt::ForRange {
+                binding,
+                start,
+                end,
+                step,
+                body,
+                ..
+            } => {
+                let prefix = format!("sv_range_{binding}");
+                let start_text = emit_coerced(start, &Type::I64, self.checked)?;
+                let end_text = emit_coerced(end, &Type::I64, self.checked)?;
+                let step_text = if let Some(step) = step {
+                    emit_coerced(step, &Type::I64, self.checked)?
+                } else {
+                    "((int64_t)1)".to_string()
+                };
+                line(
+                    out,
+                    depth,
+                    &format!("int64_t {prefix}_start = {start_text};"),
+                );
+                line(out, depth, &format!("int64_t {prefix}_end = {end_text};"));
+                line(out, depth, &format!("int64_t {prefix}_step = {step_text};"));
+                line(
+                    out,
+                    depth,
+                    &format!(
+                        "if ({prefix}_step == 0) {{ fputs(\"Sylva runtime error: range step cannot be zero\\n\", stderr); exit(1); }}"
+                    ),
+                );
+                line(
+                    out,
+                    depth,
+                    &format!(
+                        "for (int64_t {} = {prefix}_start; ({prefix}_step > 0 ? {} < {prefix}_end : {} > {prefix}_end); {} += {prefix}_step) {{",
+                        c_ident(*binding),
+                        c_ident(*binding),
+                        c_ident(*binding),
+                        c_ident(*binding)
+                    ),
+                );
+                self.statements(out, body, depth + 1)?;
+                line(out, depth, "}");
+            }
+            Stmt::Break(_) => line(out, depth, "break;"),
+            Stmt::Continue(_) => line(out, depth, "continue;"),
         }
-        Stmt::While { condition, body } => {
-            line(
-                out,
-                depth,
-                &format!("while ({}) {{", emit_expr(condition, checked)?),
-            );
-            emit_statements(out, body, depth + 1, checked)?;
-            line(out, depth, "}");
-        }
-        Stmt::ForRange {
-            name,
-            start,
-            end,
-            body,
-            span,
-            ..
-        } => {
-            let var = c_ident(name);
-            let start_tmp = format!("sv_range_start_{}_{}", var, span.line);
-            let end_tmp = format!("sv_range_end_{}_{}", var, span.line);
-            line(
-                out,
-                depth,
-                &format!("int64_t {start_tmp} = {};", emit_expr(start, checked)?),
-            );
-            line(
-                out,
-                depth,
-                &format!("int64_t {end_tmp} = {};", emit_expr(end, checked)?),
-            );
-            line(
-                out,
-                depth,
-                &format!("for (int64_t {var} = {start_tmp}; {var} < {end_tmp}; ++{var}) {{"),
-            );
-            emit_statements(out, body, depth + 1, checked)?;
-            line(out, depth, "}");
-        }
-        Stmt::Break(_) => line(out, depth, "break;"),
-        Stmt::Continue(_) => line(out, depth, "continue;"),
+        Ok(())
     }
-    Ok(())
+
+    fn binding(&self, id: usize) -> Result<&crate::semantic::BindingInfo, String> {
+        self.checked
+            .bindings
+            .get(&id)
+            .ok_or_else(|| format!("内部错误：找不到变量绑定 {id}"))
+    }
 }
 
-fn emit_expr(expr: &Expr, checked: &CheckedProgram) -> Result<String, String> {
-    let out = match &expr.kind {
-        ExprKind::Int(value) => normalize_integer(value)?,
-        ExprKind::Float(value) => value.replace('_', ""),
-        ExprKind::Bool(value) => if *value { "true" } else { "false" }.into(),
-        ExprKind::String(value) => c_string(value),
-        ExprKind::FString(_) => return Err("f-string 目前只能直接作为 print 的参数".into()),
-        ExprKind::Name(name) => c_ident(name),
+fn emit_expr(expression: &Expr, checked: &CheckedProgram) -> Result<String, String> {
+    if is_integer_literal(expression) {
+        return integer_literal_c(expression);
+    }
+    if is_float_literal(expression) {
+        return float_literal_c(expression);
+    }
+    match &expression.kind {
+        ExprKind::Int(_) | ExprKind::Float(_) => unreachable!(),
+        ExprKind::Bool(value) => Ok(if *value { "true" } else { "false" }.into()),
+        ExprKind::String(value) => Ok(c_string(value)),
+        ExprKind::FString(parts) => format_c_expr(parts, checked),
+        ExprKind::Name(_) => {
+            let binding = expression
+                .binding
+                .ok_or_else(|| "内部错误：变量引用缺少绑定".to_string())?;
+            Ok(c_ident(binding))
+        }
         ExprKind::Unary { op, value } => {
+            let text = emit_expr(value, checked)?;
             let operator = if op == "not" { "!" } else { op.as_str() };
-            format!("({operator}{})", emit_expr(value, checked)?)
+            Ok(format!("({operator}{text})"))
         }
         ExprKind::Binary { left, op, right } => {
-            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=")
-                && left.ty == Some(Type::String)
-            {
-                let compare_op = match op.as_str() {
-                    "==" => "==",
-                    "!=" => "!=",
-                    "<" => "<",
-                    "<=" => "<=",
-                    ">" => ">",
-                    ">=" => ">=",
-                    _ => unreachable!(),
-                };
-                format!(
-                    "(strcmp({}, {}) {compare_op} 0)",
-                    emit_expr(left, checked)?,
-                    emit_expr(right, checked)?
-                )
-            } else {
-                let operator = match op.as_str() {
-                    "and" => "&&",
-                    "or" => "||",
-                    "//" => "/",
-                    "@" => return Err("不支持矩阵运算符 `@`".into()),
-                    _ => op.as_str(),
-                };
-                if op == "/" {
-                    format!(
-                        "((double)({}) / (double)({}))",
-                        emit_expr(left, checked)?,
-                        emit_expr(right, checked)?
-                    )
+            let left_text = emit_expr(left, checked)?;
+            let right_text = emit_expr(right, checked)?;
+            if matches!(op.as_str(), "and" | "or") {
+                let operator = if op == "and" { "&&" } else { "||" };
+                return Ok(format!("({left_text} {operator} {right_text})"));
+            }
+            if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                let left_ty = left
+                    .ty
+                    .as_ref()
+                    .ok_or_else(|| "内部错误：比较左值缺少类型".to_string())?;
+                let right_ty = right
+                    .ty
+                    .as_ref()
+                    .ok_or_else(|| "内部错误：比较右值缺少类型".to_string())?;
+                if *left_ty == Type::String {
+                    return Ok(format!("(strcmp({left_text}, {right_text}) {op} 0)"));
+                }
+                if left_ty.is_numeric() && right_ty.is_numeric() {
+                    let target = numeric_promotion(left_ty, right_ty)
+                        .ok_or_else(|| "内部错误：比较数值没有公共类型".to_string())?;
+                    let left_text = coerce_c_text(left_text, Some(left_ty), &target)?;
+                    let right_text = coerce_c_text(right_text, Some(right_ty), &target)?;
+                    return Ok(format!("({left_text} {op} {right_text})"));
+                }
+                return Ok(format!("({left_text} {op} {right_text})"));
+            }
+            if op == "@" {
+                return Err("不支持矩阵运算符 `@`".into());
+            }
+            let target = expression
+                .ty
+                .as_ref()
+                .ok_or_else(|| "内部错误：二元表达式缺少结果类型".to_string())?;
+            let left_text = coerce_c_text(left_text, left.ty.as_ref(), target)?;
+            let right_text = coerce_c_text(right_text, right.ty.as_ref(), target)?;
+            let operator = if op == "//" { "/" } else { op.as_str() };
+            Ok(format!("({left_text} {operator} {right_text})"))
+        }
+        ExprKind::Ref { value, .. } => {
+            let ExprKind::Name(_) = &value.kind else {
+                return Err("内部错误：借用目标不是变量".into());
+            };
+            let binding = value
+                .binding
+                .ok_or_else(|| "内部错误：借用目标缺少绑定".to_string())?;
+            Ok(format!("(&{})", c_ident(binding)))
+        }
+        ExprKind::Deref { value } => {
+            let binding = value
+                .binding
+                .ok_or_else(|| "内部错误：解引用缺少绑定".to_string())?;
+            Ok(format!("(*{})", c_ident(binding)))
+        }
+        ExprKind::Call { name, args } if name == "print" => emit_print(args, checked),
+        ExprKind::Call { name, args } => {
+            let params = checked
+                .function_types
+                .get(name)
+                .map(|(params, _)| params.clone())
+                .ok_or_else(|| format!("内部错误：找不到函数 `{name}`"))?;
+            let mut rendered = Vec::new();
+            for (arg, param) in args.iter().zip(params.iter()) {
+                if param.is_reference() {
+                    rendered.push(emit_ref_argument(arg)?);
                 } else {
-                    format!(
-                        "({} {operator} {})",
-                        emit_expr(left, checked)?,
-                        emit_expr(right, checked)?
-                    )
+                    rendered.push(emit_coerced(arg, param, checked)?);
                 }
             }
+            Ok(format!("{}({})", c_function(name), rendered.join(", ")))
         }
-        ExprKind::Call { name, args } if name == "print" => emit_print(args, checked)?,
-        ExprKind::Call { name, args } => {
-            let name = checked
-                .program
-                .functions
-                .iter()
-                .find(|function| function.name == *name)
-                .map(|function| c_function(&function.name))
-                .ok_or_else(|| format!("内部错误：找不到函数 `{name}`"))?;
-            let args = args
-                .iter()
-                .map(|arg| emit_expr(arg, checked))
-                .collect::<Result<Vec<_>, _>>()?;
-            format!("{name}({})", args.join(", "))
+    }
+}
+
+fn emit_ref_argument(argument: &Expr) -> Result<String, String> {
+    match &argument.kind {
+        ExprKind::Ref { value, .. } => {
+            let binding = value
+                .binding
+                .ok_or_else(|| "内部错误：借用参数缺少绑定".to_string())?;
+            Ok(format!("(&{})", c_ident(binding)))
         }
+        ExprKind::Name(_) => {
+            let binding = argument
+                .binding
+                .ok_or_else(|| "内部错误：引用参数缺少绑定".to_string())?;
+            Ok(c_ident(binding))
+        }
+        _ => Err("内部错误：引用参数表达式形态无效".into()),
+    }
+}
+
+fn emit_coerced(
+    expression: &Expr,
+    target: &Type,
+    checked: &CheckedProgram,
+) -> Result<String, String> {
+    let text = emit_expr(expression, checked)?;
+    coerce_c_text(text, expression.ty.as_ref(), target)
+}
+
+fn coerce_c_text(text: String, source: Option<&Type>, target: &Type) -> Result<String, String> {
+    let Some(source) = source else {
+        return Ok(text);
     };
-    Ok(out)
+    if source == target {
+        return Ok(text);
+    }
+    if source.is_numeric() && target.is_numeric() {
+        return Ok(format!("(({})({}))", c_type(target), text));
+    }
+    if source.is_reference() && target.is_reference() {
+        return Ok(text);
+    }
+    Err(format!("内部错误：无法从 {source} 转换到 {target}"))
 }
 
 fn emit_print(args: &[Expr], checked: &CheckedProgram) -> Result<String, String> {
+    if args.is_empty() {
+        return Ok(format!("printf({})", c_string("\n")));
+    }
     if let [Expr {
         kind: ExprKind::FString(parts),
         ..
     }] = args
     {
-        let (mut format_string, values) = build_format(parts, checked)?;
-        format_string.push('\n');
-        let suffix = if values.is_empty() {
-            String::new()
-        } else {
-            format!(", {}", values.join(", "))
-        };
-        return Ok(format!("printf({}{suffix})", c_string(&format_string)));
+        let (mut format, values) = format_parts_c(parts, checked)?;
+        format.push('\n');
+        return Ok(format!(
+            "printf({}{})",
+            c_string(&format),
+            c_arguments(values)
+        ));
     }
-    let mut format_string = String::new();
+    let mut format = String::new();
     let mut values = Vec::new();
     for (index, arg) in args.iter().enumerate() {
         if index > 0 {
-            format_string.push(' ');
+            format.push(' ');
         }
-        let ty = arg.ty.clone().unwrap_or(Type::I64);
-        match ty {
-            Type::I64 => {
-                format_string.push_str("%lld");
-                values.push(format!("(long long)({})", emit_expr(arg, checked)?));
-            }
-            Type::F64 => {
-                format_string.push_str("%g");
-                values.push(emit_expr(arg, checked)?);
-            }
-            Type::Bool => {
-                format_string.push_str("%s");
-                values.push(format!(
-                    "({} ? \"true\" : \"false\")",
-                    emit_expr(arg, checked)?
-                ));
-            }
-            Type::String => {
-                format_string.push_str("%s");
-                values.push(emit_expr(arg, checked)?);
-            }
-            Type::Void => return Err("print 不支持 void 参数".into()),
-        }
+        format.push_str(&format_piece(arg, &mut values, checked)?);
     }
-    format_string.push('\n');
-    let suffix = if values.is_empty() {
-        String::new()
-    } else {
-        format!(", {}", values.join(", "))
-    };
-    Ok(format!("printf({}{suffix})", c_string(&format_string)))
+    format.push('\n');
+    Ok(format!(
+        "printf({}{})",
+        c_string(&format),
+        c_arguments(values)
+    ))
 }
 
-fn build_format(
+fn format_c_expr(parts: &[FStringPart], checked: &CheckedProgram) -> Result<String, String> {
+    let (format, values) = format_parts_c(parts, checked)?;
+    Ok(format!(
+        "sv_format({}{})",
+        c_string(&format),
+        c_arguments(values)
+    ))
+}
+
+fn format_parts_c(
     parts: &[FStringPart],
     checked: &CheckedProgram,
 ) -> Result<(String, Vec<String>), String> {
-    let mut format_string = String::new();
+    let mut format = String::new();
     let mut values = Vec::new();
     for part in parts {
         match part {
             FStringPart::Text(text) => {
                 for ch in text.chars() {
                     if ch == '%' {
-                        format_string.push('%');
+                        format.push('%');
                     }
-                    format_string.push(ch);
+                    format.push(ch);
                 }
             }
-            FStringPart::Value(expr) => match expr.ty.clone().unwrap_or(Type::I64) {
-                Type::I64 => {
-                    format_string.push_str("%lld");
-                    values.push(format!("(long long)({})", emit_expr(expr, checked)?));
-                }
-                Type::F64 => {
-                    format_string.push_str("%g");
-                    values.push(emit_expr(expr, checked)?);
-                }
-                Type::Bool => {
-                    format_string.push_str("%s");
-                    values.push(format!(
-                        "({} ? \"true\" : \"false\")",
-                        emit_expr(expr, checked)?
-                    ));
-                }
-                Type::String => {
-                    format_string.push_str("%s");
-                    values.push(emit_expr(expr, checked)?);
-                }
-                Type::Void => return Err("f-string 不能插入 void 表达式".into()),
-            },
+            FStringPart::Value(value) => {
+                format.push_str(&format_piece(value, &mut values, checked)?);
+            }
         }
     }
-    Ok((format_string, values))
+    Ok((format, values))
 }
 
-fn normalize_integer(value: &str) -> Result<String, String> {
-    let clean = value.replace('_', "");
-    let parsed = if let Some(rest) = clean
-        .strip_prefix("0x")
-        .or_else(|| clean.strip_prefix("0X"))
-    {
-        i128::from_str_radix(rest, 16)
-    } else if let Some(rest) = clean
-        .strip_prefix("0o")
-        .or_else(|| clean.strip_prefix("0O"))
-    {
-        i128::from_str_radix(rest, 8)
-    } else if let Some(rest) = clean
-        .strip_prefix("0b")
-        .or_else(|| clean.strip_prefix("0B"))
-    {
-        i128::from_str_radix(rest, 2)
+fn format_piece(
+    expression: &Expr,
+    values: &mut Vec<String>,
+    checked: &CheckedProgram,
+) -> Result<String, String> {
+    let ty = expression
+        .ty
+        .as_ref()
+        .ok_or_else(|| "内部错误：格式化表达式缺少类型".to_string())?;
+    let text = emit_expr(expression, checked)?;
+    match ty {
+        Type::I32 => {
+            values.push(format!("(int)({text})"));
+            Ok("%d".into())
+        }
+        Type::I64 => {
+            values.push(format!("(long long)({text})"));
+            Ok("%lld".into())
+        }
+        Type::U32 => {
+            values.push(format!("(unsigned int)({text})"));
+            Ok("%u".into())
+        }
+        Type::U64 => {
+            values.push(format!("(unsigned long long)({text})"));
+            Ok("%llu".into())
+        }
+        Type::F32 => {
+            values.push(format!("(double)({text})"));
+            Ok("%.9g".into())
+        }
+        Type::F64 => {
+            values.push(format!("(double)({text})"));
+            Ok("%.17g".into())
+        }
+        Type::Bool => {
+            values.push(format!("(({text}) ? \"true\" : \"false\")"));
+            Ok("%s".into())
+        }
+        Type::String => {
+            values.push(text);
+            Ok("%s".into())
+        }
+        Type::Void => Err("内部错误：不能格式化 void".into()),
+        Type::Ref { .. } => Err("内部错误：不能格式化引用".into()),
+    }
+}
+
+fn c_arguments(values: Vec<String>) -> String {
+    if values.is_empty() {
+        String::new()
     } else {
-        clean.parse::<i128>()
-    };
-    parsed
-        .map(|number| number.to_string())
-        .map_err(|_| format!("整数超出当前 i64 编译范围：{value}"))
+        format!(", {}", values.join(", "))
+    }
 }
 
-fn c_ident(name: &str) -> String {
-    let hex = name
-        .as_bytes()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect::<String>();
-    format!("sv_{hex}")
+fn integer_literal_c(expression: &Expr) -> Result<String, String> {
+    let value = match signed_integer_literal(expression) {
+        Some(result) => result?,
+        None => return Err("内部错误：不是整数常量".into()),
+    };
+    let ty = expression
+        .ty
+        .as_ref()
+        .ok_or_else(|| "内部错误：整数常量缺少类型".to_string())?;
+    match ty {
+        Type::I32 if value == i32::MIN as i128 => Ok("INT32_MIN".into()),
+        Type::I64 if value == i64::MIN as i128 => Ok("INT64_MIN".into()),
+        Type::I32 | Type::I64 => Ok(format!("(({})({value}LL))", c_type(ty))),
+        Type::U32 | Type::U64 => Ok(format!("(({})({value}ULL))", c_type(ty))),
+        Type::F32 | Type::F64 => {
+            let literal = if value < 0 {
+                format!("({value}LL)")
+            } else {
+                format!("({value}ULL)")
+            };
+            Ok(format!("(({})({literal}))", c_type(ty)))
+        }
+        _ => Err(format!("内部错误：整数常量类型为 {ty}")),
+    }
 }
+
+fn float_literal_c(expression: &Expr) -> Result<String, String> {
+    let mut text =
+        float_literal_text(expression).ok_or_else(|| "内部错误：不是浮点常量".to_string())?;
+    if let Some(stripped) = text.strip_prefix('+') {
+        text = stripped.to_string();
+    }
+    let ty = expression
+        .ty
+        .as_ref()
+        .ok_or_else(|| "内部错误：浮点常量缺少类型".to_string())?;
+    match ty {
+        Type::F32 | Type::F64 => Ok(format!("(({})({text}))", c_type(ty))),
+        _ => Err(format!("内部错误：浮点常量类型为 {ty}")),
+    }
+}
+
+fn c_type(ty: &Type) -> String {
+    match ty {
+        Type::I32 => "int32_t".into(),
+        Type::I64 => "int64_t".into(),
+        Type::U32 => "uint32_t".into(),
+        Type::U64 => "uint64_t".into(),
+        Type::F32 => "float".into(),
+        Type::F64 => "double".into(),
+        Type::Bool => "bool".into(),
+        Type::String => "const char *".into(),
+        Type::Void => "void".into(),
+        Type::Ref { mutable, inner } => {
+            if *mutable {
+                format!("{} *", c_type(inner))
+            } else if **inner == Type::String {
+                "const char **".into()
+            } else {
+                format!("const {} *", c_type(inner))
+            }
+        }
+    }
+}
+
+fn c_ident(binding: usize) -> String {
+    format!("sv_v_{binding}")
+}
+
 fn c_function(name: &str) -> String {
-    format!("sylva_fn_{}", c_ident(name))
+    format!(
+        "sylva_fn_{}",
+        name.as_bytes()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    )
 }
+
 fn c_string(value: &str) -> String {
     let mut out = String::from("\"");
     for byte in value.as_bytes() {
@@ -409,7 +635,7 @@ fn c_string(value: &str) -> String {
             b'\n' => out.push_str("\\n"),
             b'\r' => out.push_str("\\r"),
             b'\t' => out.push_str("\\t"),
-            0 => out.push_str("\\0"),
+            0 => out.push_str("\\x00\"\""),
             0x20..=0x7e => out.push(*byte as char),
             byte => out.push_str(&format!("\\x{byte:02x}\"\"")),
         }
@@ -417,6 +643,7 @@ fn c_string(value: &str) -> String {
     out.push('"');
     out
 }
+
 fn line(out: &mut String, depth: usize, text: &str) {
     out.push_str(&"    ".repeat(depth));
     out.push_str(text);

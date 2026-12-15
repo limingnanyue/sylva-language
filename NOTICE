@@ -1,4 +1,7 @@
 Sylva
 Copyright 2026 Sylva contributors
 
-This product includes no bundled third-party libraries at this time.
+The Sylva source repository contains no vendored third-party source code.
+Windows release archives include an unmodified subset of the Rust toolchain;
+see THIRD_PARTY_NOTICES.md and the licenses/ directory inside each release
+archive for upstream notices and license texts.

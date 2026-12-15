@@ -1,4 +1,6 @@
-use crate::ast::{Expr, ExprKind, FStringPart, Function, Param, Program, Span, Stmt, Type};
+use crate::ast::{
+    AssignTarget, Expr, ExprKind, FStringPart, Function, Param, Program, Span, Stmt, Type,
+};
 use crate::lexer::{lex, Token, TokenKind};
 
 pub fn parse(source: &str) -> Result<Program, String> {
@@ -35,12 +37,12 @@ impl Parser {
 
     fn parse_function(&mut self) -> Result<Function, String> {
         let start = self.expect_name("def")?.span;
-        let (name, _) = self.take_name("函数名")?;
+        let (name, _) = self.take_binding_name("函数名")?;
         self.expect_symbol("(")?;
         let mut params = Vec::new();
         if !self.at_symbol(")") {
             loop {
-                let (param_name, span) = self.take_name("参数名")?;
+                let (param_name, span) = self.take_binding_name("参数名")?;
                 let ty = if self.consume_symbol(":") {
                     Some(self.parse_type()?)
                 } else {
@@ -50,6 +52,7 @@ impl Parser {
                     name: param_name,
                     ty,
                     span,
+                    binding: 0,
                 });
                 if !self.consume_symbol(",") {
                     break;
@@ -74,6 +77,20 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<Type, String> {
+        if self.consume_symbol("&") {
+            let mutable = self.consume_name("mut");
+            let inner = self.parse_type()?;
+            if inner == Type::Void {
+                return Err(self.error("不能创建指向 void 的引用"));
+            }
+            if inner.is_reference() {
+                return Err(self.error("v0.1 不支持嵌套引用类型"));
+            }
+            return Ok(Type::Ref {
+                mutable,
+                inner: Box::new(inner),
+            });
+        }
         let (name, span) = self.take_name("类型名")?;
         Type::from_name(&name).ok_or_else(|| self.error_at(span, format!("未知类型 `{name}`")))
     }
@@ -120,6 +137,28 @@ impl Parser {
             return Ok(Stmt::Continue(t));
         }
 
+        if self.at_symbol("*")
+            && matches!(self.peek_kind(1), Some(TokenKind::Name(_)))
+            && matches!(
+                self.peek_kind(2),
+                Some(TokenKind::Symbol(op)) if is_assignment(op)
+            )
+        {
+            let span = self.advance().span;
+            let inner = self.parse_prefix()?;
+            let op = match &self.advance().kind {
+                TokenKind::Symbol(s) => s.clone(),
+                _ => unreachable!(),
+            };
+            let value = self.parse_expression(0)?;
+            return Ok(Stmt::Assign {
+                target: AssignTarget::Deref(Box::new(inner)),
+                op,
+                value,
+                span,
+            });
+        }
+
         if let TokenKind::Name(name) = &self.current().kind {
             if self
                 .peek_kind(1)
@@ -133,7 +172,7 @@ impl Parser {
                 };
                 let value = self.parse_expression(0)?;
                 return Ok(Stmt::Assign {
-                    name,
+                    target: AssignTarget::Name { name, binding: 0 },
                     op,
                     value,
                     span,
@@ -146,7 +185,7 @@ impl Parser {
     fn parse_let(&mut self) -> Result<Stmt, String> {
         let span = self.expect_name("let")?.span;
         self.consume_name("mut");
-        let (name, _) = self.take_name("变量名")?;
+        let (name, _) = self.take_binding_name("变量名")?;
         let ty = if self.consume_symbol(":") {
             Some(self.parse_type()?)
         } else {
@@ -159,6 +198,7 @@ impl Parser {
             ty,
             value,
             span,
+            binding: 0,
         })
     }
 
@@ -208,18 +248,25 @@ impl Parser {
 
     fn parse_for(&mut self) -> Result<Stmt, String> {
         let span = self.expect_name("for")?.span;
-        let (name, _) = self.take_name("循环变量名")?;
+        let (name, _) = self.take_binding_name("循环变量名")?;
         self.expect_name("in")?;
-        let (range, _) = self.take_name("range")?;
-        if range != "range" {
-            return Err(self.error("for 循环目前只支持 range(...)"));
-        }
+        self.expect_name("range")?;
         self.expect_symbol("(")?;
         let first = self.parse_expression(0)?;
-        let (start, end) = if self.consume_symbol(",") {
-            (first, self.parse_expression(0)?)
+        let (start, end, step) = if self.consume_symbol(",") {
+            let end = self.parse_expression(0)?;
+            let step = if self.consume_symbol(",") {
+                Some(self.parse_expression(0)?)
+            } else {
+                None
+            };
+            (first, end, step)
         } else {
-            (Expr::new(ExprKind::Int("0".into()), first.span), first)
+            (
+                Expr::new(ExprKind::Int("0".into()), first.span),
+                first,
+                None,
+            )
         };
         self.expect_symbol(")")?;
         self.expect_symbol(":")?;
@@ -228,17 +275,16 @@ impl Parser {
             name,
             start,
             end,
+            step,
             body,
             span,
+            binding: 0,
         })
     }
 
     fn parse_expression(&mut self, min_precedence: u8) -> Result<Expr, String> {
         let mut left = self.parse_prefix()?;
-        loop {
-            let Some((op, precedence)) = self.current_binary_op() else {
-                break;
-            };
+        while let Some((op, precedence)) = self.current_binary_op() {
             if precedence < min_precedence {
                 break;
             }
@@ -259,13 +305,36 @@ impl Parser {
 
     fn parse_prefix(&mut self) -> Result<Expr, String> {
         let span = self.current().span;
+        if self.at_symbol("&") {
+            self.advance();
+            let mutable = self.consume_name("mut");
+            let value = self.parse_expression(7)?;
+            return Ok(Expr::new(
+                ExprKind::Ref {
+                    mutable,
+                    value: Box::new(value),
+                },
+                span,
+            ));
+        }
+        if self.at_symbol("*") {
+            self.advance();
+            let value = self.parse_expression(7)?;
+            return Ok(Expr::new(
+                ExprKind::Deref {
+                    value: Box::new(value),
+                },
+                span,
+            ));
+        }
         if self.at_name("not") || self.at_symbol("-") || self.at_symbol("+") {
             let op = self.advance();
             let op_text = match op.kind {
                 TokenKind::Name(s) | TokenKind::Symbol(s) => s,
                 _ => unreachable!(),
             };
-            let value = self.parse_expression(7)?;
+            let precedence = if op_text == "not" { 3 } else { 7 };
+            let value = self.parse_expression(precedence)?;
             return Ok(Expr::new(
                 ExprKind::Unary {
                     op: op_text,
@@ -334,6 +403,9 @@ impl Parser {
                 pos += 2;
                 continue;
             }
+            if chars[pos] == '}' {
+                return Err(self.error_at(span, "f-string 中 `}` 没有对应的 `{`"));
+            }
             if chars[pos] == '{' {
                 if !text.is_empty() {
                     parts.push(FStringPart::Text(std::mem::take(&mut text)));
@@ -361,10 +433,19 @@ impl Parser {
                     return Err(self.error_at(span, "f-string 插值不能为空"));
                 }
                 let mut nested = Parser::new(lex(&fragment)?);
-                let expr = nested.parse_expression(0)?;
+                let mut expr = nested.parse_expression(0)?;
                 if !nested.at_kind(|k| matches!(k, TokenKind::Newline | TokenKind::Eof)) {
                     return Err(self.error_at(span, "f-string 插值中包含多余内容"));
                 }
+                let mut base_line = span.line;
+                let mut base_column = span.column + 2 + start;
+                for (index, ch) in chars[..start].iter().enumerate() {
+                    if *ch == '\n' {
+                        base_line += 1;
+                        base_column = start - index;
+                    }
+                }
+                shift_expr_spans(&mut expr, base_line, base_column);
                 parts.push(FStringPart::Value(expr));
                 pos += 1;
             } else {
@@ -462,6 +543,13 @@ impl Parser {
             Err(self.error_at(token.span, format!("需要{what}")))
         }
     }
+    fn take_binding_name(&mut self, what: &str) -> Result<(String, Span), String> {
+        let (name, span) = self.take_name(what)?;
+        if is_keyword(&name) {
+            return Err(self.error_at(span, format!("`{name}` 是保留关键字，不能作为{what}")));
+        }
+        Ok((name, span))
+    }
     fn expect_kind(
         &mut self,
         predicate: impl FnOnce(&TokenKind) -> bool,
@@ -483,4 +571,73 @@ impl Parser {
 
 fn is_assignment(op: &str) -> bool {
     matches!(op, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "//=")
+}
+
+fn is_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "def"
+            | "return"
+            | "let"
+            | "mut"
+            | "for"
+            | "while"
+            | "if"
+            | "elif"
+            | "else"
+            | "break"
+            | "continue"
+            | "in"
+            | "range"
+            | "true"
+            | "false"
+            | "and"
+            | "or"
+            | "not"
+            | "match"
+            | "struct"
+            | "enum"
+            | "import"
+            | "from"
+            | "as"
+            | "unsafe"
+            | "own"
+    )
+}
+
+fn shift_span(span: &mut Span, base_line: usize, base_column: usize) {
+    if span.line == 1 {
+        span.column = base_column + span.column - 1;
+    }
+    span.line = base_line + span.line - 1;
+}
+
+fn shift_expr_spans(expr: &mut Expr, base_line: usize, base_column: usize) {
+    shift_span(&mut expr.span, base_line, base_column);
+    match &mut expr.kind {
+        ExprKind::Unary { value, .. } | ExprKind::Ref { value, .. } | ExprKind::Deref { value } => {
+            shift_expr_spans(value, base_line, base_column)
+        }
+        ExprKind::Binary { left, right, .. } => {
+            shift_expr_spans(left, base_line, base_column);
+            shift_expr_spans(right, base_line, base_column);
+        }
+        ExprKind::Call { args, .. } => {
+            for arg in args {
+                shift_expr_spans(arg, base_line, base_column);
+            }
+        }
+        ExprKind::FString(parts) => {
+            for part in parts {
+                if let FStringPart::Value(value) = part {
+                    shift_expr_spans(value, base_line, base_column);
+                }
+            }
+        }
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::Name(_) => {}
+    }
 }

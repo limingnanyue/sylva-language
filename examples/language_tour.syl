@@ -1,0 +1,32 @@
+def inc(p: &mut i64) -> void:
+    *p += 1
+
+def sum_to(limit: i64) -> i64:
+    let total = 0
+    for i in range(1, limit, 1):
+        if i == 3:
+            continue
+        total += i
+    return total
+
+let count = 2
+inc(&mut count)
+
+let pointer = &mut count
+*pointer += 10
+inc(pointer)
+
+print(f"count={count}")
+print(f"sum_to({count})={sum_to(count)}")
+
+let name = "Sylva"
+let message = f"hello, {name}!"
+print(message)
+
+let raw = r#"C:\Sylva\examples"#
+print(raw)
+
+let values = 0
+for i in range(4, 0, -1):
+    values += i
+print(values)
