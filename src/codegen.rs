@@ -201,7 +201,7 @@ fn emit_expr(expr: &Expr, checked: &CheckedProgram) -> Result<String, String> {
         ExprKind::Float(value) => value.replace('_', ""),
         ExprKind::Bool(value) => if *value { "true" } else { "false" }.into(),
         ExprKind::String(value) => c_string(value),
-        ExprKind::FString(_) => return Err("f-string ???????? print ???".into()),
+        ExprKind::FString(_) => return Err("f-string 目前只能直接作为 print 的参数".into()),
         ExprKind::Name(name) => c_ident(name),
         ExprKind::Unary { op, value } => {
             let operator = if op == "not" { "!" } else { op.as_str() };
@@ -230,7 +230,7 @@ fn emit_expr(expr: &Expr, checked: &CheckedProgram) -> Result<String, String> {
                     "and" => "&&",
                     "or" => "||",
                     "//" => "/",
-                    "@" => return Err("???????? `@`".into()),
+                    "@" => return Err("不支持矩阵运算符 `@`".into()),
                     _ => op.as_str(),
                 };
                 if op == "/" {
@@ -256,7 +256,7 @@ fn emit_expr(expr: &Expr, checked: &CheckedProgram) -> Result<String, String> {
                 .iter()
                 .find(|function| function.name == *name)
                 .map(|function| c_function(&function.name))
-                .ok_or_else(|| format!("????:????? `{name}`"))?;
+                .ok_or_else(|| format!("内部错误：找不到函数 `{name}`"))?;
             let args = args
                 .iter()
                 .map(|arg| emit_expr(arg, checked))
@@ -309,7 +309,7 @@ fn emit_print(args: &[Expr], checked: &CheckedProgram) -> Result<String, String>
                 format_string.push_str("%s");
                 values.push(emit_expr(arg, checked)?);
             }
-            Type::Void => return Err("print ??? void ??".into()),
+            Type::Void => return Err("print 不支持 void 参数".into()),
         }
     }
     format_string.push('\n');
@@ -357,7 +357,7 @@ fn build_format(
                     format_string.push_str("%s");
                     values.push(emit_expr(expr, checked)?);
                 }
-                Type::Void => return Err("f-string ???? void ???".into()),
+                Type::Void => return Err("f-string 不能插入 void 表达式".into()),
             },
         }
     }
@@ -386,7 +386,7 @@ fn normalize_integer(value: &str) -> Result<String, String> {
     };
     parsed
         .map(|number| number.to_string())
-        .map_err(|_| format!("?????? i64 ????:{value}"))
+        .map_err(|_| format!("整数超出当前 i64 编译范围：{value}"))
 }
 
 fn c_ident(name: &str) -> String {

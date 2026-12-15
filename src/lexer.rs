@@ -127,7 +127,7 @@ impl<'a> Lexer<'a> {
                 self.push(TokenKind::Symbol(ch.to_string()), span);
             } else {
                 return Err(format!(
-                    "{}:{}: ?????? `{ch}`",
+                    "{}:{}: 无法识别字符 `{ch}`",
                     span.line, span.column
                 ));
             }
@@ -158,7 +158,7 @@ impl<'a> Lexer<'a> {
                 }
                 '\t' => {
                     return Err(format!(
-                        "{}:{}: ???????,??????",
+                        "{}:{}: 缩进请使用空格，不支持制表符",
                         self.line, self.column
                     ))
                 }
@@ -187,7 +187,7 @@ impl<'a> Lexer<'a> {
             }
             if width != *self.indent_stack.last().unwrap() {
                 return Err(format!(
-                    "{}:{}: ??????????",
+                    "{}:{}: 缩进层级与前文不一致",
                     start.line, start.column
                 ));
             }
@@ -274,12 +274,12 @@ impl<'a> Lexer<'a> {
                 return Ok(out);
             }
             if ch == '\n' || ch == '\r' {
-                return Err(format!("{}:{}: ???????", span.line, span.column));
+                return Err(format!("{}:{}: 字符串没有闭合", span.line, span.column));
             }
             if ch == '\\' {
                 let escaped = self
                     .advance()
-                    .ok_or_else(|| format!("{}:{}: ????????", span.line, span.column))?;
+                    .ok_or_else(|| format!("{}:{}: 字符串转义不完整", span.line, span.column))?;
                 out.push(match escaped {
                     'n' => '\n',
                     'r' => '\r',
@@ -294,7 +294,7 @@ impl<'a> Lexer<'a> {
                 out.push(ch);
             }
         }
-        Err(format!("{}:{}: ???????", span.line, span.column))
+        Err(format!("{}:{}: 字符串没有闭合", span.line, span.column))
     }
 
     fn skip_line_comment(&mut self) {
@@ -326,7 +326,7 @@ impl<'a> Lexer<'a> {
                 self.advance();
             }
         }
-        Err(format!("{}:{}: ????????", start.line, start.column))
+        Err(format!("{}:{}: 多行注释没有闭合", start.line, start.column))
     }
 
     fn starts_with(&self, text: &str) -> bool {

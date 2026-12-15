@@ -23,7 +23,7 @@ fn main() -> ExitCode {
 fn run_cli(args: Vec<String>) -> Result<(), String> {
     let Some(command) = args.first().map(String::as_str) else {
         print_usage();
-        return Err("????".into());
+        return Err("缺少命令".into());
     };
     if command == "--help" || command == "-h" || command == "help" {
         print_usage();
@@ -32,10 +32,10 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
     let source = args
         .get(1)
         .filter(|arg| !arg.starts_with('-'))
-        .ok_or_else(|| format!("?? `{command}` ?? .syl ???"))?;
+        .ok_or_else(|| format!("命令 `{command}` 缺少 .syl 源文件"))?;
     let source_path = PathBuf::from(source);
     let text = fs::read_to_string(&source_path)
-        .map_err(|e| format!("???? {}:{e}", source_path.display()))?;
+        .map_err(|e| format!("无法读取 {}：{e}", source_path.display()))?;
     let program = parser::parse(&text).map_err(|e| format!("{}: {e}", source_path.display()))?;
     let checked =
         semantic::check(program).map_err(|e| format!("{}: {e}", source_path.display()))?;
@@ -43,7 +43,7 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
     match command {
         "check" => {
             println!(
-                "????:{} ???,????????",
+                "检查通过：{} 个函数，静态类型校验完成",
                 checked.program.functions.len()
             );
             Ok(())
@@ -51,23 +51,23 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         "build" => build_command(&source_path, &checked, &args[2..]).map(|_| ()),
         "run" => {
             if args[2..].iter().any(|arg| arg == "--emit-c") {
-                return Err("`run` ??? `--emit-c`;??? `build --emit-c` ?? C ??".into());
+                return Err("`run` 不支持 `--emit-c`；请使用 `build --emit-c` 导出 C 源码".into());
             }
             let output = build_command(&source_path, &checked, &args[2..])?;
             let status = Command::new(&output)
                 .status()
-                .map_err(|e| format!("???? {}:{e}", output.display()))?;
+                .map_err(|e| format!("无法启动 {}：{e}", output.display()))?;
             if !status.success() {
                 return Err(format!(
-                    "Sylva ????,??? {}",
+                    "Sylva 程序退出，状态码 {}",
                     status
                         .code()
-                        .map_or_else(|| "??".into(), |c| c.to_string())
+                        .map_or_else(|| "未知".into(), |c| c.to_string())
                 ));
             }
             Ok(())
         }
-        other => Err(format!("???? `{other}`??? `sylva --help` ????")),
+        other => Err(format!("未知命令 `{other}`。运行 `sylva --help` 查看用法")),
     }
 }
 
@@ -84,14 +84,14 @@ fn build_command(
         match args[i].as_str() {
             "-o" | "--output" => {
                 i += 1;
-                output = Some(PathBuf::from(args.get(i).ok_or("`-o` ??????")?));
+                output = Some(PathBuf::from(args.get(i).ok_or("`-o` 需要输出路径")?));
             }
             "--cc" => {
                 i += 1;
-                compiler = Some(args.get(i).ok_or("`--cc` ???????")?.clone());
+                compiler = Some(args.get(i).ok_or("`--cc` 需要编译器路径")?.clone());
             }
             "--emit-c" => emit_c = true,
-            flag => return Err(format!("???? `{flag}`")),
+            flag => return Err(format!("未知参数 `{flag}`")),
         }
         i += 1;
     }
@@ -99,8 +99,8 @@ fn build_command(
     if emit_c {
         let generated = codegen::generate_c(checked)?;
         let target = output.unwrap_or_else(|| source.with_extension("c"));
-        fs::write(&target, generated).map_err(|e| format!("???? {}:{e}", target.display()))?;
-        println!("??? C ??:{}", target.display());
+        fs::write(&target, generated).map_err(|e| format!("无法写入 {}：{e}", target.display()))?;
+        println!("已生成 C 源码：{}", target.display());
         return Ok(target);
     }
 
@@ -116,9 +116,9 @@ fn build_command(
             unique_suffix()
         ));
         fs::write(&c_file, codegen::generate_c(checked)?)
-            .map_err(|e| format!("?????? C ??:{e}"))?;
+            .map_err(|e| format!("无法写入临时 C 源码：{e}"))?;
         let status = invoke_compiler(&compiler, &c_file, &output)
-            .map_err(|e| format!("{e};??? C ????? {}", c_file.display()))?;
+            .map_err(|e| format!("{e}；生成的 C 源码保留在 {}", c_file.display()))?;
         (status, c_file)
     } else {
         let rustc = env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
@@ -128,26 +128,26 @@ fn build_command(
             unique_suffix()
         ));
         fs::write(&rust_file, rust_codegen::generate_rust(checked)?)
-            .map_err(|e| format!("?????? Rust ??:{e}"))?;
+            .map_err(|e| format!("无法写入临时 Rust 源码：{e}"))?;
         let status = invoke_rustc(&rustc, &rust_file, &output)
-            .map_err(|e| format!("{e};??? Rust ????? {}", rust_file.display()))?;
+            .map_err(|e| format!("{e}；生成的 Rust 源码保留在 {}", rust_file.display()))?;
         (status, rust_file)
     };
     if !status.success() {
         return Err(format!(
-            "???????,??? {};??????? {}",
+            "本机编译器退出，状态码 {}；生成源码保留在 {}",
             status
                 .code()
-                .map_or_else(|| "??".into(), |c| c.to_string()),
+                .map_or_else(|| "未知".into(), |c| c.to_string()),
             temp_file.display()
         ));
     }
     let _ = fs::remove_file(&temp_file);
-    println!("????????:{}", output.display());
+    println!("已生成可执行文件：{}", output.display());
     if cfg!(windows) {
         let pdb = output.with_extension("pdb");
         if pdb.exists() {
-            println!("???????:{}", pdb.display());
+            println!("已生成调试符号：{}", pdb.display());
         }
     }
     Ok(output)
@@ -171,7 +171,7 @@ fn find_compiler(executable: String) -> Result<Compiler, String> {
     if Command::new(&executable).arg("--version").output().is_ok() {
         Ok(Compiler { executable, kind })
     } else {
-        Err(format!("??????? C ??? `{executable}`"))
+        Err(format!("无法启动指定的 C 编译器 `{executable}`"))
     }
 }
 
@@ -182,7 +182,7 @@ fn invoke_rustc(
 ) -> Result<std::process::ExitStatus, String> {
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("???????? {}:{e}", parent.display()))?;
+            .map_err(|e| format!("无法创建输出目录 {}：{e}", parent.display()))?;
     }
     let result = Command::new(rustc)
         .arg("--edition=2021")
@@ -193,7 +193,7 @@ fn invoke_rustc(
         .arg("-o")
         .arg(output)
         .output()
-        .map_err(|e| format!("???? Rust ??? `{rustc}`:{e}"))?;
+        .map_err(|e| format!("无法启动 Rust 编译器 `{rustc}`：{e}"))?;
     if !result.stdout.is_empty() {
         print!("{}", String::from_utf8_lossy(&result.stdout));
     }
@@ -227,7 +227,7 @@ fn invoke_compiler(
 ) -> Result<std::process::ExitStatus, String> {
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
-            .map_err(|e| format!("???????? {}:{e}", parent.display()))?;
+            .map_err(|e| format!("无法创建输出目录 {}：{e}", parent.display()))?;
     }
     let mut command = Command::new(&compiler.executable);
     match compiler.kind {
@@ -284,7 +284,7 @@ fn invoke_compiler(
     }
     let result = command
         .output()
-        .map_err(|e| format!("?? {} ??:{e}", compiler.executable))?;
+        .map_err(|e| format!("启动 {} 失败：{e}", compiler.executable))?;
     if matches!(compiler.kind, CompilerKind::Msvc | CompilerKind::ClangCl) {
         let _ = fs::remove_file(c_file.with_extension("compiler.pdb"));
     }
@@ -310,5 +310,5 @@ fn unique_suffix() -> u128 {
         .map_or(0, |d| d.as_nanos())
 }
 fn print_usage() {
-    println!("Sylva 0.1 ?????\n\n??:\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n???? Rust ?????????;--cc ?? C ?????? C ???Windows ??????????\n??:i64/f64/bool/string????if/elif/else?while?range ???print ? f-string?");
+    println!("Sylva 0.1 编译器原型\n\n用法：\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认通过 Rust 编译器生成原生程序；--cc 指定 C 编译器后使用 C 后端。Windows 下默认开启调试信息。\n支持：i64/f64/bool/string、函数、if/elif/else、while、range 循环、print 与 f-string。");
 }

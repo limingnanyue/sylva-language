@@ -35,12 +35,12 @@ impl Parser {
 
     fn parse_function(&mut self) -> Result<Function, String> {
         let start = self.expect_name("def")?.span;
-        let (name, _) = self.take_name("???")?;
+        let (name, _) = self.take_name("函数名")?;
         self.expect_symbol("(")?;
         let mut params = Vec::new();
         if !self.at_symbol(")") {
             loop {
-                let (param_name, span) = self.take_name("???")?;
+                let (param_name, span) = self.take_name("参数名")?;
                 let ty = if self.consume_symbol(":") {
                     Some(self.parse_type()?)
                 } else {
@@ -74,23 +74,23 @@ impl Parser {
     }
 
     fn parse_type(&mut self) -> Result<Type, String> {
-        let (name, span) = self.take_name("???")?;
-        Type::from_name(&name).ok_or_else(|| self.error_at(span, format!("???? `{name}`")))
+        let (name, span) = self.take_name("类型名")?;
+        Type::from_name(&name).ok_or_else(|| self.error_at(span, format!("未知类型 `{name}`")))
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
-        self.expect_kind(|k| matches!(k, TokenKind::Newline), "??")?;
+        self.expect_kind(|k| matches!(k, TokenKind::Newline), "换行")?;
         self.skip_newlines();
-        self.expect_kind(|k| matches!(k, TokenKind::Indent), "?????")?;
+        self.expect_kind(|k| matches!(k, TokenKind::Indent), "缩进代码块")?;
         let mut body = Vec::new();
         self.skip_newlines();
         while !self.at_kind(|k| matches!(k, TokenKind::Dedent | TokenKind::Eof)) {
             body.push(self.parse_statement()?);
             self.skip_newlines();
         }
-        self.expect_kind(|k| matches!(k, TokenKind::Dedent), "?????")?;
+        self.expect_kind(|k| matches!(k, TokenKind::Dedent), "代码块结束")?;
         if body.is_empty() {
-            return Err(self.error("???????"));
+            return Err(self.error("代码块不能为空"));
         }
         Ok(body)
     }
@@ -146,7 +146,7 @@ impl Parser {
     fn parse_let(&mut self) -> Result<Stmt, String> {
         let span = self.expect_name("let")?.span;
         self.consume_name("mut");
-        let (name, _) = self.take_name("???")?;
+        let (name, _) = self.take_name("变量名")?;
         let ty = if self.consume_symbol(":") {
             Some(self.parse_type()?)
         } else {
@@ -208,11 +208,11 @@ impl Parser {
 
     fn parse_for(&mut self) -> Result<Stmt, String> {
         let span = self.expect_name("for")?.span;
-        let (name, _) = self.take_name("?????")?;
+        let (name, _) = self.take_name("循环变量名")?;
         self.expect_name("in")?;
         let (range, _) = self.take_name("range")?;
         if range != "range" {
-            return Err(self.error("for ??????? range(...)"));
+            return Err(self.error("for 循环目前只支持 range(...)"));
         }
         self.expect_symbol("(")?;
         let first = self.parse_expression(0)?;
@@ -314,7 +314,7 @@ impl Parser {
                 self.expect_symbol(")")?;
                 Ok(expression)
             }
-            other => Err(self.error_at(token.span, format!("???????,???? {other:?}"))),
+            other => Err(self.error_at(token.span, format!("这里需要表达式，实际得到 {other:?}"))),
         }
     }
 
@@ -354,16 +354,16 @@ impl Parser {
                     pos += 1;
                 }
                 if depth != 0 {
-                    return Err(self.error_at(span, "f-string ? `{` ????? `}`"));
+                    return Err(self.error_at(span, "f-string 中 `{` 没有对应的 `}`"));
                 }
                 let fragment: String = chars[start..pos].iter().collect();
                 if fragment.trim().is_empty() {
-                    return Err(self.error_at(span, "f-string ??????"));
+                    return Err(self.error_at(span, "f-string 插值不能为空"));
                 }
                 let mut nested = Parser::new(lex(&fragment)?);
                 let expr = nested.parse_expression(0)?;
                 if !nested.at_kind(|k| matches!(k, TokenKind::Newline | TokenKind::Eof)) {
-                    return Err(self.error_at(span, "f-string ?????????"));
+                    return Err(self.error_at(span, "f-string 插值中包含多余内容"));
                 }
                 parts.push(FStringPart::Value(expr));
                 pos += 1;
@@ -444,14 +444,14 @@ impl Parser {
         if self.consume_symbol(symbol) {
             Ok(())
         } else {
-            Err(self.error(format!("?? `{symbol}`")))
+            Err(self.error(format!("需要 `{symbol}`")))
         }
     }
     fn expect_name(&mut self, name: &str) -> Result<Token, String> {
         if self.at_name(name) {
             Ok(self.advance())
         } else {
-            Err(self.error(format!("?? `{name}`")))
+            Err(self.error(format!("需要 `{name}`")))
         }
     }
     fn take_name(&mut self, what: &str) -> Result<(String, Span), String> {
@@ -459,7 +459,7 @@ impl Parser {
         if let TokenKind::Name(name) = token.kind {
             Ok((name, token.span))
         } else {
-            Err(self.error_at(token.span, format!("??{what}")))
+            Err(self.error_at(token.span, format!("需要{what}")))
         }
     }
     fn expect_kind(
@@ -470,7 +470,7 @@ impl Parser {
         if predicate(&self.current().kind) {
             Ok(self.advance())
         } else {
-            Err(self.error(format!("??{what}")))
+            Err(self.error(format!("需要{what}")))
         }
     }
     fn error(&self, message: impl AsRef<str>) -> String {

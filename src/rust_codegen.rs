@@ -120,7 +120,7 @@ impl Emitter<'_> {
             } => {
                 let target = self
                     .lookup(name)
-                    .ok_or_else(|| format!("????:????? `{name}`"))?;
+                    .ok_or_else(|| format!("内部错误：找不到变量 `{name}`"))?;
                 let expression = self.expr(value)?;
                 let expression = self.coerce(expression, value.ty.as_ref(), &target);
                 let op = match op.as_str() {
@@ -230,7 +230,7 @@ impl Emitter<'_> {
                     "and" => "&&",
                     "or" => "||",
                     "//" => "/",
-                    "@" => return Err("???????? `@`".into()),
+                    "@" => return Err("不支持矩阵运算符 `@`".into()),
                     other => other,
                 };
                 if matches!(op.as_str(), "+" | "-" | "*" | "/" | "//" | "%") {
@@ -259,7 +259,7 @@ impl Emitter<'_> {
                     .checked
                     .function_types
                     .get(name)
-                    .ok_or_else(|| format!("????:????? `{name}`"))?;
+                    .ok_or_else(|| format!("内部错误：找不到函数 `{name}`"))?;
                 let args = args
                     .iter()
                     .zip(param_types)
@@ -408,5 +408,5 @@ fn normalize_integer(value: &str) -> Result<String, String> {
     };
     parsed
         .map(|number| number.to_string())
-        .map_err(|_| format!("?????? i64 ????:{value}"))
+        .map_err(|_| format!("整数超出当前 i64 编译范围：{value}"))
 }

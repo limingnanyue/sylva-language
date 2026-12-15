@@ -45,7 +45,7 @@ fn check_accepts_utf8_bom_functions_and_control_flow() {
     let output = sylva(&["check", source.to_str().expect("temporary path is UTF-8")]);
 
     assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("????"));
+    assert!(String::from_utf8_lossy(&output.stdout).contains("检查通过"));
 }
 
 #[test]
@@ -57,7 +57,7 @@ fn check_reports_invalid_loop_control_with_source_location() {
     assert!(!output.status.success());
     let diagnostic = String::from_utf8_lossy(&output.stderr);
     assert!(diagnostic.contains("1:1"));
-    assert!(diagnostic.contains("????????"));
+    assert!(diagnostic.contains("只能出现在循环中"));
 }
 
 #[test]

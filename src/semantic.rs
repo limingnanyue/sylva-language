@@ -15,12 +15,12 @@ pub fn check(mut program: Program) -> Result<CheckedProgram, String> {
     };
     for function in &program.functions {
         if function.name == "print" {
-            return Err(error(function.span, "`print` ?????,??????"));
+            return Err(error(function.span, "`print` 是内置函数，不能重新定义"));
         }
         if checker.functions.contains_key(&function.name) {
             return Err(error(
                 function.span,
-                format!("?? `{}` ????", function.name),
+                format!("函数 `{}` 重复定义", function.name),
             ));
         }
         let params: Vec<Type> = function
@@ -59,7 +59,7 @@ impl Checker {
         for (index, param) in function.params.iter().enumerate() {
             let ty = param.ty.clone().unwrap_or(Type::I64);
             if self.scopes[0].insert(param.name.clone(), ty).is_some() {
-                return Err(error(param.span, format!("?? `{}` ????", param.name)));
+                return Err(error(param.span, format!("参数 `{}` 重复定义", param.name)));
             }
             let _ = index;
         }
@@ -92,17 +92,17 @@ impl Checker {
                     return Err(error(
                         *span,
                         format!(
-                            "?? `{name}` ??? {},????? {}",
+                            "变量 `{name}` 标注为 {}，但初始值是 {}",
                             show(&declared),
                             show(&value_type)
                         ),
                     ));
                 }
                 if declared == Type::Void {
-                    return Err(error(*span, "?????? void ??"));
+                    return Err(error(*span, "变量不能使用 void 类型"));
                 }
                 if self.scopes.last().unwrap().contains_key(name) {
-                    return Err(error(*span, format!("?? `{name}` ??????????")));
+                    return Err(error(*span, format!("变量 `{name}` 在当前代码块重复定义")));
                 }
                 self.scopes
                     .last_mut()
@@ -118,20 +118,20 @@ impl Checker {
                 let actual = self.check_expr(value)?;
                 let target = self
                     .lookup(name)
-                    .ok_or_else(|| error(*span, format!("?? `{name}` ????")))?;
+                    .ok_or_else(|| error(*span, format!("变量 `{name}` 尚未定义")))?;
                 if op != "=" && !matches!(op.as_str(), "+=" | "-=" | "*=" | "/=" | "%=" | "//=") {
-                    return Err(error(*span, format!("???????? `{op}`")));
+                    return Err(error(*span, format!("不支持赋值运算符 `{op}`")));
                 }
                 if matches!(op.as_str(), "+=" | "-=" | "*=" | "/=" | "%=" | "//=")
                     && (!is_numeric(&target) || !is_numeric(&actual))
                 {
-                    return Err(error(*span, "???????????"));
+                    return Err(error(*span, "复合赋值只支持数值变量"));
                 }
                 if !compatible(&target, &actual) {
                     return Err(error(
                         *span,
                         format!(
-                            "??? {} ????? {} ??? `{name}`",
+                            "不能把 {} 赋给类型为 {} 的变量 `{name}`",
                             show(&actual),
                             show(&target)
                         ),
@@ -145,7 +145,7 @@ impl Checker {
                 let expected = self
                     .current_return
                     .clone()
-                    .ok_or_else(|| error(*span, "return ????????"))?;
+                    .ok_or_else(|| error(*span, "return 只能出现在函数中"))?;
                 let actual = if let Some(value) = value {
                     self.check_expr(value)?
                 } else {
@@ -155,7 +155,7 @@ impl Checker {
                     return Err(error(
                         *span,
                         format!(
-                            "??????? {},? return ?? {}",
+                            "函数返回类型是 {}，但 return 返回 {}",
                             show(&expected),
                             show(&actual)
                         ),
@@ -170,7 +170,7 @@ impl Checker {
                 for (condition, body) in branches {
                     let ty = self.check_expr(condition)?;
                     if ty != Type::Bool {
-                        return Err(error(condition.span, "if ????? bool"));
+                        return Err(error(condition.span, "if 条件必须是 bool"));
                     }
                     self.with_scope(body)?;
                 }
@@ -183,7 +183,7 @@ impl Checker {
             } => {
                 let ty = self.check_expr(condition)?;
                 if ty != Type::Bool {
-                    return Err(error(condition.span, "while ????? bool"));
+                    return Err(error(condition.span, "while 条件必须是 bool"));
                 }
                 self.loops += 1;
                 let result = self.with_scope(body);
@@ -200,7 +200,7 @@ impl Checker {
                 let start_type = self.check_expr(start)?;
                 let end_type = self.check_expr(end)?;
                 if start_type != Type::I64 || end_type != Type::I64 {
-                    return Err(error(*span, "range ?????????"));
+                    return Err(error(*span, "range 的起止值必须是整数"));
                 }
                 self.loops += 1;
                 self.scopes.push(HashMap::from([(name.clone(), Type::I64)]));
@@ -211,7 +211,7 @@ impl Checker {
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
                 if self.loops == 0 {
-                    return Err(error(*span, "break ? continue ????????"));
+                    return Err(error(*span, "break 和 continue 只能出现在循环中"));
                 }
             }
         }
@@ -236,7 +236,7 @@ impl Checker {
                     if let FStringPart::Value(value) = part {
                         let value_type = self.check_expr(value)?;
                         if value_type == Type::Void {
-                            return Err(error(value.span, "f-string ???? void ???"));
+                            return Err(error(value.span, "f-string 不能插入 void 表达式"));
                         }
                     }
                 }
@@ -244,14 +244,14 @@ impl Checker {
             }
             ExprKind::Name(name) => self
                 .lookup(name)
-                .ok_or_else(|| error(expression.span, format!("?? `{name}` ????")))?,
+                .ok_or_else(|| error(expression.span, format!("变量 `{name}` 尚未定义")))?,
             ExprKind::Unary { op, value } => {
                 let value_type = self.check_expr(value)?;
                 match op.as_str() {
                     "not" if value_type == Type::Bool => Type::Bool,
                     "+" | "-" if is_numeric(&value_type) => value_type,
-                    "not" => return Err(error(expression.span, "not ???? bool")),
-                    _ => return Err(error(expression.span, "?? + ? - ??????")),
+                    "not" => return Err(error(expression.span, "not 只能用于 bool")),
+                    _ => return Err(error(expression.span, "一元 + 或 - 只能用于数值")),
                 }
             }
             ExprKind::Binary { left, op, right } => {
@@ -262,7 +262,7 @@ impl Checker {
                         Type::Bool
                     }
                     "and" | "or" => {
-                        return Err(error(expression.span, format!("`{op}` ?????? bool")))
+                        return Err(error(expression.span, format!("`{op}` 两侧都必须是 bool")))
                     }
                     "==" | "!=" | "<" | "<=" | ">" | ">=" => {
                         if !(compatible(&left_type, &right_type)
@@ -270,7 +270,7 @@ impl Checker {
                         {
                             return Err(error(
                                 expression.span,
-                                format!("???? {} ? {}", show(&left_type), show(&right_type)),
+                                format!("不能比较 {} 与 {}", show(&left_type), show(&right_type)),
                             ));
                         }
                         Type::Bool
@@ -278,14 +278,14 @@ impl Checker {
                     "@" => {
                         return Err(error(
                             expression.span,
-                            "???? `@` ?? Tensor ?????",
+                            "矩阵乘法 `@` 将在 Tensor 里程碑实现",
                         ))
                     }
                     "+" | "-" | "*" | "/" | "//" | "%" => {
                         if !is_numeric(&left_type) || !is_numeric(&right_type) {
                             return Err(error(
                                 expression.span,
-                                format!("??? `{op}` ?????"),
+                                format!("运算符 `{op}` 只支持数值"),
                             ));
                         }
                         if op == "/" || left_type == Type::F64 || right_type == Type::F64 {
@@ -294,27 +294,27 @@ impl Checker {
                             Type::I64
                         }
                     }
-                    _ => return Err(error(expression.span, format!("??????? `{op}`"))),
+                    _ => return Err(error(expression.span, format!("不支持的运算符 `{op}`"))),
                 }
             }
             ExprKind::Call { name, args } if name == "print" => {
                 for arg in args {
                     let ty = self.check_expr(arg)?;
                     if ty == Type::Void {
-                        return Err(error(arg.span, "print ????? void"));
+                        return Err(error(arg.span, "print 参数不能是 void"));
                     }
                 }
                 Type::Void
             }
             ExprKind::Call { name, args } => {
                 let Some((params, ret)) = self.functions.get(name).cloned() else {
-                    return Err(error(expression.span, format!("?? `{name}` ????")));
+                    return Err(error(expression.span, format!("函数 `{name}` 尚未定义")));
                 };
                 if params.len() != args.len() {
                     return Err(error(
                         expression.span,
                         format!(
-                            "?? `{name}` ?? {} ???,?? {} ?",
+                            "函数 `{name}` 需要 {} 个参数，收到 {} 个",
                             params.len(),
                             args.len()
                         ),
@@ -326,7 +326,7 @@ impl Checker {
                         return Err(error(
                             arg.span,
                             format!(
-                                "?? `{name}` ?? {} ????? {},?? {}",
+                                "函数 `{name}` 的第 {} 个参数需要 {}，收到 {}",
                                 index + 1,
                                 show(param),
                                 show(&actual)
