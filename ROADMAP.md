@@ -11,9 +11,15 @@
 - [x] Windows x64 原生 `.exe` + PDB 输出与独立解压版发布包。
 - [x] 可选 C11 导出/后端、自动化测试、文档与许可证清单。
 
-## v0.2：Tensor 基础
+## v0.2：Tensor 基础（测试版开发准备中）
 
-- 张量类型与形状检查、CPU 后端、基础算子、广播与最小 Tensor 示例。
+- [ ] `Tensor[f32|f64, 形状]` 原生类型、静态/符号/动态形状与诊断。
+- [ ] 张量字面量、`zeros/ones/full/reshape` 创建与变形。
+- [ ] CPU 逐元素运算、NumPy 风格广播、`@` 矩阵乘、`.T`、归约与激活。
+- [ ] 默认 Rust 后端的 Windows/Linux CPU 运行时与动态形状运行期校验。
+- [ ] `examples/tensor_demo.syl` 与 v0.2 测试版独立包。
+
+测试版范围、拟定语法、迭代里程碑和验收矩阵见 [`docs/v0.2-plan.md`](docs/v0.2-plan.md)。
 
 ## v0.3：并发与后端服务
 
