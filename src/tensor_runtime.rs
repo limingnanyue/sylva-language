@@ -366,13 +366,13 @@ macro_rules! sv_define_tensor_unary_op {
 
 sv_define_tensor_unary_op!(sv_tensor_neg_f32, F32, |value: f32| -value);
 sv_define_tensor_unary_op!(sv_tensor_neg_f64, F64, |value: f64| -value);
-sv_define_tensor_unary_op!(sv_tensor_relu_f32, F32, |value: f32| if value > 0.0 { value } else { 0.0 });
-sv_define_tensor_unary_op!(sv_tensor_relu_f64, F64, |value: f64| if value > 0.0 { value } else { 0.0 });
+sv_define_tensor_unary_op!(sv_tensor_relu_f32, F32, |value: f32| if value > 0.0 || value.is_nan() { value } else { 0.0 });
+sv_define_tensor_unary_op!(sv_tensor_relu_f64, F64, |value: f64| if value > 0.0 || value.is_nan() { value } else { 0.0 });
 
 fn sv_tensor_transpose(tensor: &SvTensor) -> SvTensor {
     if tensor.shape.len() != 2 {
         sv_tensor_fail(&format!(
-            ".T 在 v0.2 测试版仅支持二维 Tensor，实际形状 {:?}",
+            ".T 在 v0.2仅支持二维 Tensor，实际形状 {:?}",
             tensor.shape
         ));
     }
@@ -381,24 +381,51 @@ fn sv_tensor_transpose(tensor: &SvTensor) -> SvTensor {
     let count = rows
         .checked_mul(cols)
         .unwrap_or_else(|| sv_tensor_fail("Tensor 转置元素总数溢出"));
+    const BLOCK: usize = 16;
     let data = match &tensor.data {
         SvTensorData::F32(values) => {
             let values = values.as_slice();
             let mut output = alloc::vec![0.0f32; count];
-            for row in 0..rows {
-                for col in 0..cols {
-                    output[col * rows + row] = values[row * cols + col];
+            let mut row_base = 0usize;
+            while row_base < rows {
+                let row_end = (row_base + BLOCK).min(rows);
+                let mut col_base = 0usize;
+                while col_base < cols {
+                    let col_end = (col_base + BLOCK).min(cols);
+                    for row in row_base..row_end {
+                        let source = &values[row * cols + col_base..row * cols + col_end];
+                        let mut output_index = col_base * rows + row;
+                        for &value in source {
+                            output[output_index] = value;
+                            output_index += rows;
+                        }
+                    }
+                    col_base = col_end;
                 }
+                row_base = row_end;
             }
             SvTensorData::F32(Rc::new(output))
         }
         SvTensorData::F64(values) => {
             let values = values.as_slice();
             let mut output = alloc::vec![0.0f64; count];
-            for row in 0..rows {
-                for col in 0..cols {
-                    output[col * rows + row] = values[row * cols + col];
+            let mut row_base = 0usize;
+            while row_base < rows {
+                let row_end = (row_base + BLOCK).min(rows);
+                let mut col_base = 0usize;
+                while col_base < cols {
+                    let col_end = (col_base + BLOCK).min(cols);
+                    for row in row_base..row_end {
+                        let source = &values[row * cols + col_base..row * cols + col_end];
+                        let mut output_index = col_base * rows + row;
+                        for &value in source {
+                            output[output_index] = value;
+                            output_index += rows;
+                        }
+                    }
+                    col_base = col_end;
                 }
+                row_base = row_end;
             }
             SvTensorData::F64(Rc::new(output))
         }
@@ -434,18 +461,23 @@ macro_rules! sv_define_tensor_matmul {
                         .unwrap_or_else(|| sv_tensor_fail("矩阵乘法输出元素总数溢出"));
                     let zero: $ty = 0.0;
                     let mut output = alloc::vec![zero; count];
-                    for row in 0..m {
-                        let left_row = row * k;
-                        let output_row = &mut output[row * n..(row + 1) * n];
+                    const ROW_BLOCK: usize = 8;
+                    let mut row_base = 0usize;
+                    while row_base < m {
+                        let row_end = (row_base + ROW_BLOCK).min(m);
                         for inner in 0..k {
-                            let left_value = left_data[left_row + inner];
                             let right_row = &right_data[inner * n..(inner + 1) * n];
-                            for (output_value, &right_value) in
-                                output_row.iter_mut().zip(right_row.iter())
-                            {
-                                *output_value += left_value * right_value;
+                            for row in row_base..row_end {
+                                let left_value = left_data[row * k + inner];
+                                let output_row = &mut output[row * n..(row + 1) * n];
+                                for (output_value, &right_value) in
+                                    output_row.iter_mut().zip(right_row.iter())
+                                {
+                                    *output_value += left_value * right_value;
+                                }
                             }
                         }
+                        row_base = row_end;
                     }
                     SvTensor {
                         shape: Rc::new(alloc::vec![m, n]),

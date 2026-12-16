@@ -1,0 +1,10 @@
+# v0.2 Tensor blocked-transpose benchmark: 512 x 512 f32 transposed 32 times.
+# Expected output: transpose_sum=8388608
+let x: Tensor[f32, (512, 512)] = full(512, 512, 1.0)
+let mut total: f32 = 0.0
+let i: i64 = 0
+while i < 32:
+    let y = x.T
+    total += sum(y)
+    i += 1
+print(f"transpose_sum={total}")

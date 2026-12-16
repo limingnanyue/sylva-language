@@ -140,12 +140,12 @@ pub fn matmul_shape(left: &TensorShape, right: &TensorShape) -> Result<TensorSha
         ([m, k1], [k2]) => (vec![m.clone()], k1, k2),
         ([_], [_]) => {
             return Err(ShapeError::new(
-                "一维点积 @ 在 v0.2 测试版暂不支持；请把其中一个操作数表示为二维矩阵",
+                "一维点积 @ 在 v0.2暂不支持；请把其中一个操作数表示为二维矩阵",
             ))
         }
         _ => {
             return Err(ShapeError::new(format!(
-                "v0.2 测试版 @ 仅支持二维矩阵乘及一维向量与二维矩阵相乘，收到 {left} 与 {right}"
+                "v0.2 @ 仅支持二维矩阵乘及一维向量与二维矩阵相乘，收到 {left} 与 {right}"
             )))
         }
     };
@@ -164,7 +164,7 @@ pub fn transpose_shape(shape: &TensorShape) -> Result<TensorShape, ShapeError> {
             Ok(TensorShape::Known(vec![dims[1].clone(), dims[0].clone()]))
         }
         TensorShape::Known(dims) => Err(ShapeError::new(format!(
-            ".T 在 v0.2 测试版仅支持二维 Tensor，当前形状为 ({})",
+            ".T 在 v0.2仅支持二维 Tensor，当前形状为 ({})",
             dims.iter()
                 .map(ToString::to_string)
                 .collect::<Vec<_>>()

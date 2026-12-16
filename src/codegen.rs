@@ -48,8 +48,7 @@ static SV_MAYBE_UNUSED char *sv_format(const char *format, ...) {
 pub fn generate_c(checked: &CheckedProgram) -> Result<String, String> {
     if crate::semantic::program_uses_tensor(checked) {
         return Err(
-            "Tensor CPU 运算在 v0.2 测试版仅支持默认 Rust 后端；可选 C11 后端暂不支持 Tensor"
-                .into(),
+            "Tensor CPU 运算在 v0.2 仅支持默认 Rust 后端；可选 C11 后端暂不支持 Tensor".into(),
         );
     }
     let mut out = String::from(C_RUNTIME);

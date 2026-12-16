@@ -121,6 +121,10 @@ fn build_command(
     if emit_c {
         let generated = codegen::generate_c(checked)?;
         let target = output.unwrap_or_else(|| source.with_extension("c"));
+        if let Some(parent) = target.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)
+                .map_err(|e| format!("无法创建输出目录 {}：{e}", parent.display()))?;
+        }
         fs::write(&target, generated).map_err(|e| format!("无法写入 {}：{e}", target.display()))?;
         println!("已生成 C 源码：{}", target.display());
         return Ok(target);
@@ -153,9 +157,6 @@ fn build_command(
             std::process::id(),
             unique_build_id()
         ));
-        if cfg!(windows) {
-            let _ = fs::remove_file(output.with_extension("pdb"));
-        }
         fs::write(&rust_file, rust_codegen::generate_rust(checked)?)
             .map_err(|e| format!("无法写入临时 Rust 源码：{e}"))?;
         let status = invoke_rustc(&rustc, &rust_file, &output)
@@ -299,15 +300,41 @@ fn find_rust_lld(rustc: &Path) -> Option<PathBuf> {
     candidates.into_iter().find(|candidate| candidate.is_file())
 }
 
+fn absolute_path(path: &Path) -> Result<PathBuf, String> {
+    if path.is_absolute() {
+        Ok(path.to_path_buf())
+    } else {
+        env::current_dir()
+            .map(|current| current.join(path))
+            .map_err(|e| format!("无法获取当前目录：{e}"))
+    }
+}
+
+fn copy_artifact(staged: &Path, destination: &Path) -> Result<(), String> {
+    fs::copy(staged, destination)
+        .map_err(|e| format!("无法写入输出文件 {}：{e}", destination.display()))?;
+    let _ = fs::remove_file(staged);
+    Ok(())
+}
+
 fn invoke_rustc(
     rustc: &Path,
     source: &Path,
     output: &Path,
 ) -> Result<std::process::ExitStatus, String> {
+    let source = absolute_path(source)?;
+    let output = absolute_path(output)?;
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("无法创建输出目录 {}：{e}", parent.display()))?;
     }
+    let staged_output = source.with_extension(if cfg!(windows) {
+        "sylva.exe"
+    } else {
+        "sylva.out"
+    });
+    let _ = fs::remove_file(&staged_output);
+    let _ = fs::remove_file(staged_output.with_extension("pdb"));
     let mut command = Command::new(rustc);
     command
         .arg("--edition=2021")
@@ -335,9 +362,9 @@ fn invoke_rustc(
             .arg("link-arg=/debug");
     }
     let result = command
-        .arg(source)
+        .arg(&source)
         .arg("-o")
-        .arg(output)
+        .arg(&staged_output)
         .output()
         .map_err(|e| format!("无法启动 Rust 编译器 `{}`：{e}", rustc.display()))?;
     if !result.stdout.is_empty() {
@@ -345,6 +372,18 @@ fn invoke_rustc(
     }
     if !result.stderr.is_empty() {
         eprint!("{}", String::from_utf8_lossy(&result.stderr));
+    }
+    if result.status.success() {
+        copy_artifact(&staged_output, &output)?;
+        if cfg!(windows) {
+            let staged_pdb = staged_output.with_extension("pdb");
+            let final_pdb = output.with_extension("pdb");
+            if staged_pdb.is_file() {
+                copy_artifact(&staged_pdb, &final_pdb)?;
+            } else {
+                let _ = fs::remove_file(final_pdb);
+            }
+        }
     }
     Ok(result.status)
 }
@@ -371,6 +410,8 @@ fn invoke_compiler(
     c_file: &Path,
     output: &Path,
 ) -> Result<std::process::ExitStatus, String> {
+    let c_file = absolute_path(c_file)?;
+    let output = absolute_path(output)?;
     if let Some(parent) = output.parent().filter(|p| !p.as_os_str().is_empty()) {
         fs::create_dir_all(parent)
             .map_err(|e| format!("无法创建输出目录 {}：{e}", parent.display()))?;
@@ -387,9 +428,11 @@ fn invoke_compiler(
                 .arg(format!("/Fe:{}", output.display()));
             let pdb = output.with_extension("pdb");
             let compiler_pdb = c_file.with_extension("compiler.pdb");
+            let compiler_object = c_file.with_extension("obj");
             command
                 .arg(format!("/Fd:{}", compiler_pdb.display()))
-                .arg(c_file);
+                .arg(format!("/Fo:{}", compiler_object.display()))
+                .arg(&c_file);
             command
                 .arg("/link")
                 .arg("/DEBUG")
@@ -402,7 +445,7 @@ fn invoke_compiler(
                 .arg("-Wall")
                 .arg("-O2")
                 .arg("-g")
-                .arg(c_file)
+                .arg(&c_file)
                 .arg("-o")
                 .arg(output);
             if cfg!(windows) {
@@ -415,17 +458,17 @@ fn invoke_compiler(
                 .arg("-Wall")
                 .arg("-O2")
                 .arg("-g")
-                .arg(c_file)
+                .arg(&c_file)
                 .arg("-o")
                 .arg(output);
         }
     }
-    let result = command
-        .output()
-        .map_err(|e| format!("启动 {} 失败：{e}", compiler.executable))?;
+    let result = command.output();
     if matches!(compiler.kind, CompilerKind::Msvc | CompilerKind::ClangCl) {
         let _ = fs::remove_file(c_file.with_extension("compiler.pdb"));
+        let _ = fs::remove_file(c_file.with_extension("obj"));
     }
+    let result = result.map_err(|e| format!("启动 {} 失败：{e}", compiler.executable))?;
     if !result.stdout.is_empty() {
         print!("{}", String::from_utf8_lossy(&result.stdout));
     }

@@ -435,7 +435,7 @@ fn cli_exposes_help_version_and_c_export() {
 
     let project = TempProject::new();
     let source = project.source("print(f\"value={6 * 7}\")\n");
-    let c_path = project.0.join("program.c");
+    let c_path = project.0.join("nested 输出").join("program.c");
     let output = sylva(&[
         "build",
         source.to_str().expect("temporary path is UTF-8"),
@@ -473,6 +473,39 @@ fn build_and_run_handle_unicode_and_space_paths() {
     assert!(output_path.with_extension("pdb").exists());
 }
 
+#[cfg(windows)]
+#[test]
+fn failed_rust_link_does_not_leave_intermediates_in_working_directory() {
+    let project = TempProject::new();
+    fs::write(project.0.join("probe.syl"), "print(1)\n").expect("probe source should be written");
+    let bad_linker = project.0.join("bad-linker.exe");
+    fs::write(&bad_linker, b"not an executable linker").expect("fake linker should be written");
+    fs::write(project.0.join("out.exe"), b"previous executable")
+        .expect("previous executable should be written");
+    fs::write(project.0.join("out.pdb"), b"previous symbols")
+        .expect("previous symbols should be written");
+    let output = Command::new(env!("CARGO_BIN_EXE_sylva"))
+        .current_dir(&project.0)
+        .env("SYLVA_RUST_LLD", &bad_linker)
+        .args(["build", "probe.syl", "-o", "out.exe"])
+        .output()
+        .expect("Sylva CLI should start");
+    assert!(!output.status.success(), "linker failure should propagate");
+    let mut names = fs::read_dir(&project.0)
+        .expect("project directory should be readable")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["bad-linker.exe", "out.exe", "out.pdb", "probe.syl"]);
+    assert_eq!(
+        fs::read(project.0.join("out.exe")).expect("previous executable should remain"),
+        b"previous executable"
+    );
+    assert_eq!(
+        fs::read(project.0.join("out.pdb")).expect("previous symbols should remain"),
+        b"previous symbols"
+    );
+}
 #[cfg(not(windows))]
 #[test]
 fn c_backend_matches_rust_backend_when_cc_is_available() {

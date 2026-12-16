@@ -1,10 +1,10 @@
 # Windows 使用与开发说明
 
-Windows x64 是 Sylva `v0.2.0-test.4` Tensor CPU 测试版的一等支持平台。GitHub Pre-release 提供解压即用的 `sylva-0.2.0-test.4-windows-x64.zip`；稳定用户可使用 `v0.1.1`。
+Windows x64 是 Sylva `v0.2.0` Tensor CPU 正式版的一等支持平台。GitHub Release 提供解压即用的 `sylva-0.2.0-windows-x64.zip`；上一稳定版本为 `v0.1.1`。
 
-## 终端用户：使用测试版发布包
+## 终端用户：使用正式版发布包
 
-1. 下载并校验 `sylva-0.2.0-test.4-windows-x64.zip` 及其 `.sha256` 文件。
+1. 下载并校验 `sylva-0.2.0-windows-x64.zip` 及其 `.sha256` 文件。
 2. 解压到任意包含普通字符或 Unicode/空格路径的目录。
 3. 在该目录打开 PowerShell 或命令提示符：
 
@@ -28,8 +28,8 @@ Windows x64 是 Sylva `v0.2.0-test.4` Tensor CPU 测试版的一等支持平台�
 校验压缩包：
 
 ```powershell
-Get-FileHash .\sylva-0.2.0-test.4-windows-x64.zip -Algorithm SHA256
-Get-Content .\sylva-0.2.0-test.4-windows-x64.zip.sha256
+Get-FileHash .\sylva-0.2.0-windows-x64.zip -Algorithm SHA256
+Get-Content .\sylva-0.2.0-windows-x64.zip.sha256
 ```
 
 ## 从源码构建编译器
@@ -51,7 +51,7 @@ Windows 下 `.cargo/config.toml` 默认使用 `+crt-static` 静态链接 C 运�
 
 同时查找 `rust-lld.exe`：`SYLVA_RUST_LLD`、`rustc.exe` 同目录、或 `rustc --print sysroot` 下 `lib\rustlib\<host>\bin\rust-lld.exe`。常规 rustup 工具链自带兼容的 `rust-lld.exe`。
 
-发布测试版前运行：
+发布前运行：
 
 ```powershell
 cargo fmt --check
@@ -70,15 +70,15 @@ pwsh -NoProfile -File .\scripts\package-windows.ps1
 .\sylva.exe build .\examples\hello.syl --cc cl -o .\hello-c.exe
 ```
 
-支持 `cl.exe`、`clang-cl.exe` 及类 Unix `clang`/`gcc` 参数形式。C 后端是标量程序的辅助能力，默认 Rust CPU 后端才是 Tensor 测试版的主路径：
+支持 `cl.exe`、`clang-cl.exe` 及类 Unix `clang`/`gcc` 参数形式。C 后端是标量程序的辅助能力，默认 Rust CPU 后端才是 Tensor 的主路径：
 
-- 含 Tensor 的程序使用 `--emit-c` 或 `--cc` 会得到“Tensor CPU 运算在 v0.2 测试版仅支持默认 Rust 后端”的明确诊断。
+- 含 Tensor 的程序使用 `--emit-c` 或 `--cc` 会得到“Tensor CPU 运算在 v0.2 仅支持默认 Rust 后端”的明确诊断。
 - C 后端尚未进行不同编译器版本之间的完整语义一致性认证，并沿用 C 编译器对函数实参/二元操作数的求值顺序。涉及同一变量副作用且依赖顺序的程序请使用默认 Rust 后端。
 
 ## 已知平台边界
 
-- v0.2 测试版面向现代 64 位 Windows（开发与发布验证环境为 Windows Server 2025 / Windows 11 兼容内核）；不承诺 Windows 7/8 等已停止支持的旧系统。
+- v0.2 面向现代 64 位 Windows（开发与发布验证环境为 Windows Server 2025 / Windows 11 兼容内核）；不承诺 Windows 7/8 等已停止支持的旧系统。
 - 不提供 ARM64 Windows、32 位 x86、macOS 或 Wasm 产物。
-- Tensor 测试版仅提供 CPU `f32`/`f64` 实现，不含 GPU/NPU、自动微分或 MLIR/LLVM 后端。
+- Tensor 仅提供 CPU `f32`/`f64` 实现，不含 GPU/NPU、自动微分或 MLIR/LLVM 后端。
 - 暂不支持窗口程序子系统（GUI）；生成程序为控制台程序。
 - 反病毒软件可能对刚生成但尚未签名的 `.exe` 进行扫描；本项目未对发布包做代码签名。

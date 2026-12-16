@@ -1,6 +1,6 @@
-# 标准库状态（v0.2.0-test.4）
+# 标准库状态（v0.2.0）
 
-v0.2.0-test.4 尚未提供可 `import` 的 `.syl` 标准库源码，也没有模块导入系统。当前由编译器与生成运行时内建：
+v0.2.0 尚未提供可 `import` 的 `.syl` 标准库源码，也没有模块导入系统。当前由编译器与生成运行时内建：
 
 | 能力 | 语法 | 说明 |
 | --- | --- | --- |
@@ -22,7 +22,7 @@ v0.2.0-test.4 尚未提供可 `import` 的 `.syl` 标准库源码，也没有模
 | `sylva.io` / `sylva.os` | 文件、流、环境变量和进程 | 规划中 |
 | `sylva.ffi` | C 函数导入与导出 | 规划中 |
 | `sylva.http` / `sylva.task` / `sylva.db` | HTTP、协程任务和数据库 | 规划中 |
-| `sylva.tensor` | 张量扩展算子、随机初始化与设备管理 | v0.2 测试版以编译器内建提供基础 CPU Tensor；模块 API 规划中 |
+| `sylva.tensor` | 张量扩展算子、随机初始化与设备管理 | v0.2以编译器内建提供基础 CPU Tensor；模块 API 规划中 |
 | `sylva.nn` / `sylva.device` | 神经网络层、损失、设备枚举与流同步 | 规划中 |
 | `sylva.gui` / `sylva.web.dom` | 原生界面和 Wasm DOM 绑定 | 规划中 |
 | `sylva.win32` | 可选 Windows API 封装 | 规划中 |

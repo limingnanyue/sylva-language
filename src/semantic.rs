@@ -1122,10 +1122,7 @@ impl Checker {
             }
             "sum" | "mean" => {
                 if args.len() != 1 {
-                    return Err(error(
-                        span,
-                        format!("`{name}` 在 v0.2 测试版需要恰好 1 个 Tensor 参数"),
-                    ));
+                    return Err(error(span, format!("`{name}` 需要恰好 1 个 Tensor 参数")));
                 }
                 let hint = match expected {
                     Some(Type::F32) => Some(Type::Tensor {
@@ -1149,10 +1146,7 @@ impl Checker {
             }
             "relu" | "silu" | "softmax" => {
                 if args.len() != 1 {
-                    return Err(error(
-                        span,
-                        format!("`{name}` 在 v0.2 测试版需要恰好 1 个 Tensor 参数"),
-                    ));
+                    return Err(error(span, format!("`{name}` 需要恰好 1 个 Tensor 参数")));
                 }
                 let hint = tensor_dtype_hint(expected);
                 let arg_type = self.check_expr(&mut args[0], hint.as_ref(), false)?;

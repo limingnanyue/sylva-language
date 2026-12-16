@@ -197,6 +197,10 @@ let probabilities = softmax(logits)
 print(probabilities)
 print(sum(probabilities), mean(probabilities))
 print(silu([0.0, 1.0]))
+let nonfinite: Tensor[f32, (4)] = [0.0 / 0.0, -1.0, 2.0, 1.0 / 0.0]
+let nonfinite64: Tensor[f64, (4)] = [0.0 / 0.0, -2.0, 3.0, 1.0 / 0.0]
+print(relu(nonfinite))
+print(relu(nonfinite64))
 let matrix64: Tensor[f64, (2, 2)] = [[1, 2], [3, 4]]
 let vector64: Tensor[f64, (2)] = [10, 20]
 print(vector64 @ matrix64)
@@ -212,6 +216,8 @@ print(matrix64 @ vector64)
     assert!(output.contains("tensor<f32, (2)>\n[0, 0.7310586]"));
     assert!(output.contains("tensor<f64, (2)>\n[70, 100]"));
     assert!(output.contains("tensor<f64, (2)>\n[50, 110]"));
+    assert!(output.contains("tensor<f32, (4)>\n[NaN, 0, 2, inf]"));
+    assert!(output.contains("tensor<f64, (4)>\n[NaN, 0, 3, inf]"));
 }
 
 #[test]
@@ -376,6 +382,33 @@ let z: Tensor[f32, (3)] = add_refs(&x, &y)
     let output = sylva(&["check", source.to_str().expect("temporary path is UTF-8")]);
     assert!(!output.status.success());
     assert!(stderr(&output).contains("形状"), "{}", stderr(&output));
+}
+
+#[test]
+fn tensor_blocked_kernels_cover_non_multiple_dimensions() {
+    let project = TempProject::new();
+    let program = r#"
+let wide: Tensor[f32, (2, 17)] = [[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], [18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34]]
+print(wide.T)
+let tall = reshape(wide, 17, 2)
+print(tall.T)
+let empty: Tensor[f32, (0, 5)] = zeros(0, 5)
+print(empty.T)
+let a: Tensor[f64, (9, 3)] = full(9, 3, 1.0)
+let b: Tensor[f64, (3, 2)] = full(3, 2, 1.0)
+print(a @ b)
+"#;
+    let output = run_program(&project, program);
+    assert!(output.contains(
+        "tensor<f32, (17, 2)>\n[[1, 18],\n [2, 19],\n [3, 20],\n [4, 21],\n [5, 22],\n [6, 23],\n [7, 24],\n [8, 25],\n [9, 26],\n [10, 27],\n [11, 28],\n [12, 29],\n [13, 30],\n [14, 31],\n [15, 32],\n [16, 33],\n [17, 34]]"
+    ));
+    assert!(output.contains(
+        "tensor<f32, (2, 17)>\n[[1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21, 23, 25, 27, 29, 31, 33],\n [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32, 34]]"
+    ));
+    assert!(output.contains("tensor<f32, (5, 0)>\n[[],\n [],\n [],\n [],\n []]"));
+    assert!(output.contains(
+        "tensor<f64, (9, 2)>\n[[3, 3],\n [3, 3],\n [3, 3],\n [3, 3],\n [3, 3],\n [3, 3],\n [3, 3],\n [3, 3],\n [3, 3]]"
+    ));
 }
 
 #[test]

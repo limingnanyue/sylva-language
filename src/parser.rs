@@ -105,7 +105,7 @@ impl Parser {
         let dtype = TensorDtype::from_name(&dtype_name).ok_or_else(|| {
             self.error_at(
                 dtype_span,
-                format!("v0.2 测试版 Tensor 元素类型仅支持 f32 或 f64，收到 `{dtype_name}`"),
+                format!("v0.2 Tensor 元素类型仅支持 f32 或 f64，收到 `{dtype_name}`"),
             )
         })?;
         self.expect_symbol(",")?;
