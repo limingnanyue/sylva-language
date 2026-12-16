@@ -344,8 +344,10 @@ pub fn generate_rust(checked: &CheckedProgram) -> Result<String, String> {
         LINUX_RUNTIME
     });
     out.push('\n');
-    out.push_str(TENSOR_RUNTIME);
-    out.push('\n');
+    if crate::semantic::program_uses_tensor(checked) {
+        out.push_str(TENSOR_RUNTIME);
+        out.push('\n');
+    }
     for function in &checked.program.functions {
         emit_function(&mut out, function, checked)?;
         out.push('\n');
@@ -937,6 +939,27 @@ impl Emitter<'_> {
         }
     }
 
+    fn display_expr(&self, expression: &Expr) -> Result<String, String> {
+        if expression.ty.as_ref().is_some_and(Type::is_tensor) {
+            match &expression.kind {
+                ExprKind::Name(_) => {
+                    let binding = expression
+                        .binding
+                        .ok_or_else(|| "内部错误：Tensor 打印变量缺少绑定".to_string())?;
+                    return Ok(format!("&{}", ident(binding)));
+                }
+                ExprKind::Deref { value } => {
+                    let binding = value
+                        .binding
+                        .ok_or_else(|| "内部错误：Tensor 打印引用缺少绑定".to_string())?;
+                    return Ok(format!("&(*{})", ident(binding)));
+                }
+                _ => {}
+            }
+        }
+        self.expr(expression)
+    }
+
     fn flatten_tensor_literal(
         &self,
         expression: &Expr,
@@ -1174,7 +1197,7 @@ impl Emitter<'_> {
         let mut names = Vec::new();
         for arg in args {
             let name = self.fresh_temp();
-            let expression = self.expr(arg)?;
+            let expression = self.display_expr(arg)?;
             names.push(name.clone());
             bindings.push((name, expression));
         }
@@ -1203,7 +1226,7 @@ impl Emitter<'_> {
                 FStringPart::Value(value) => {
                     format.push_str("{}");
                     let name = self.fresh_temp();
-                    let expression = self.expr(value)?;
+                    let expression = self.display_expr(value)?;
                     names.push(name.clone());
                     bindings.push((name, expression));
                 }
@@ -1379,4 +1402,31 @@ fn line(out: &mut String, depth: usize, text: &str) {
     out.push_str(&"    ".repeat(depth));
     out.push_str(text);
     out.push('\n');
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{parser, semantic};
+
+    fn checked(source: &str) -> CheckedProgram {
+        let program = parser::parse(source).expect("test source should parse");
+        semantic::check(program).expect("test source should pass semantic checks")
+    }
+
+    #[test]
+    fn emits_tensor_runtime_only_when_needed_and_does_not_clone_for_print() {
+        let scalar = generate_rust(&checked("let value = 1\nprint(value)\n"))
+            .expect("scalar program should generate");
+        assert!(!scalar.contains("struct SvTensor"));
+        assert!(!scalar.contains("sv_tensor_add_f32"));
+
+        let tensor = generate_rust(&checked(
+            "let values: Tensor[f32, (2)] = [1, 2]\nprint(values)\n",
+        ))
+        .expect("tensor program should generate");
+        assert!(tensor.contains("struct SvTensor"));
+        assert!(tensor.contains("sv_tensor_from_data_f32"));
+        assert!(tensor.contains("let sv_tmp_0 = &sv_v_0;"));
+    }
 }

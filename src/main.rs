@@ -128,8 +128,8 @@ fn build_command(
 
     let output = output.unwrap_or_else(|| default_output(source));
     let c_compiler = compiler
-        .or_else(|| env::var("SYLVA_CC").ok())
-        .or_else(|| env::var("CC").ok());
+        .or_else(|| non_empty_env("SYLVA_CC"))
+        .or_else(|| non_empty_env("CC"));
     let using_c_backend = c_compiler.is_some();
     let (status, temp_file) = if let Some(requested) = c_compiler {
         let compiler = find_compiler(requested)?;
@@ -442,6 +442,11 @@ fn default_output(source: &Path) -> PathBuf {
         source.with_extension("out")
     }
 }
+
+fn non_empty_env(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|value| !value.trim().is_empty())
+}
+
 fn unique_build_id() -> String {
     let stamp = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)

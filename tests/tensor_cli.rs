@@ -155,6 +155,9 @@ print(dividend / divisor)
 let scalar: f32 = 3.5
 print(broadcast + scalar)
 print(scalar * broadcast)
+let left3: Tensor[f32, (2, 1, 2)] = [[[1, 2]], [[3, 4]]]
+let right3: Tensor[f32, (1, 3, 1)] = [[[10], [20], [30]]]
+print(left3 + right3)
 "#;
     let output = run_program(&project, program);
     assert!(output.contains("tensor<f32, (2, 3)>\n[[11, 21, 31],\n [12, 22, 32]]"));
@@ -165,6 +168,9 @@ print(scalar * broadcast)
     assert!(output.contains("tensor<f32, (2)>\n[4, 4]"));
     assert!(output.contains("tensor<f32, (2, 3)>\n[[14.5, 24.5, 34.5],\n [15.5, 25.5, 35.5]]"));
     assert!(output.contains("tensor<f32, (2, 3)>\n[[38.5, 73.5, 108.5],\n [42, 77, 112]]"));
+    assert!(output.contains(
+        "tensor<f32, (2, 3, 2)>\n[[[11, 12],\n  [21, 22],\n  [31, 32]],\n [[13, 14],\n  [23, 24],\n  [33, 34]]]"
+    ));
 }
 
 #[test]

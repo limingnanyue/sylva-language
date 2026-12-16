@@ -207,8 +207,6 @@ macro_rules! sv_define_binary_tensor_op {
         fn $name(left: &SvTensor, right: &SvTensor) -> SvTensor {
             let shape = sv_tensor_broadcast_shape(&left.shape, &right.shape);
             let count = sv_tensor_numel(&shape, "Tensor 逐元素运算");
-            let left_strides = sv_tensor_broadcast_strides(&left.shape, &shape);
-            let right_strides = sv_tensor_broadcast_strides(&right.shape, &shape);
             let (left_data, right_data) = match (&left.data, &right.data) {
                 (SvTensorData::$variant(left_values), SvTensorData::$variant(right_values)) => {
                     (left_values, right_values)
@@ -216,17 +214,30 @@ macro_rules! sv_define_binary_tensor_op {
                 _ => sv_tensor_fail("Tensor 逐元素运算两侧 dtype 不一致"),
             };
             let mut output = Vec::with_capacity(count);
-            for out_index in 0..count {
-                let mut remainder = out_index;
+            if left.shape == right.shape {
+                for index in 0..count {
+                    output.push(left_data[index] $op right_data[index]);
+                }
+            } else {
+                let left_strides = sv_tensor_broadcast_strides(&left.shape, &shape);
+                let right_strides = sv_tensor_broadcast_strides(&right.shape, &shape);
+                let mut coordinates = alloc::vec![0usize; shape.len()];
                 let mut left_index = 0usize;
                 let mut right_index = 0usize;
-                for axis in (0..shape.len()).rev() {
-                    let coordinate = remainder % shape[axis];
-                    remainder /= shape[axis];
-                    left_index += coordinate * left_strides[axis];
-                    right_index += coordinate * right_strides[axis];
+                for _ in 0..count {
+                    output.push(left_data[left_index] $op right_data[right_index]);
+                    for axis in (0..shape.len()).rev() {
+                        coordinates[axis] += 1;
+                        left_index += left_strides[axis];
+                        right_index += right_strides[axis];
+                        if coordinates[axis] < shape[axis] {
+                            break;
+                        }
+                        coordinates[axis] = 0;
+                        left_index -= left_strides[axis] * shape[axis];
+                        right_index -= right_strides[axis] * shape[axis];
+                    }
                 }
-                output.push(left_data[left_index] $op right_data[right_index]);
             }
             SvTensor {
                 shape,
@@ -367,12 +378,16 @@ macro_rules! sv_define_tensor_matmul {
                     let zero: $ty = 0.0;
                     let mut output = alloc::vec![zero; count];
                     for row in 0..m {
-                        for col in 0..n {
-                            let mut sum: $ty = 0.0;
-                            for inner in 0..k {
-                                sum += left_data[row * k + inner] * right_data[inner * n + col];
+                        let left_row = row * k;
+                        let output_row = &mut output[row * n..(row + 1) * n];
+                        for inner in 0..k {
+                            let left_value = left_data[left_row + inner];
+                            let right_row = &right_data[inner * n..(inner + 1) * n];
+                            for (output_value, &right_value) in
+                                output_row.iter_mut().zip(right_row.iter())
+                            {
+                                *output_value += left_value * right_value;
                             }
-                            output[row * n + col] = sum;
                         }
                     }
                     SvTensor {
@@ -390,12 +405,15 @@ macro_rules! sv_define_tensor_matmul {
                     }
                     let zero: $ty = 0.0;
                     let mut output = alloc::vec![zero; n];
-                    for col in 0..n {
-                        let mut sum: $ty = 0.0;
-                        for inner in 0..k {
-                            sum += left_data[inner] * right_data[inner * n + col];
+                    let output_row = &mut output[..n];
+                    for inner in 0..k {
+                        let left_value = left_data[inner];
+                        let right_row = &right_data[inner * n..(inner + 1) * n];
+                        for (output_value, &right_value) in
+                            output_row.iter_mut().zip(right_row.iter())
+                        {
+                            *output_value += left_value * right_value;
                         }
-                        output[col] = sum;
                     }
                     SvTensor {
                         shape: alloc::vec![n],
@@ -413,9 +431,12 @@ macro_rules! sv_define_tensor_matmul {
                     let zero: $ty = 0.0;
                     let mut output = alloc::vec![zero; m];
                     for row in 0..m {
+                        let left_row = &left_data[row * k..(row + 1) * k];
                         let mut sum: $ty = 0.0;
-                        for inner in 0..k {
-                            sum += left_data[row * k + inner] * right_data[inner];
+                        for (&left_value, &right_value) in
+                            left_row.iter().zip(right_data.iter())
+                        {
+                            sum += left_value * right_value;
                         }
                         output[row] = sum;
                     }
@@ -567,6 +588,7 @@ fn sv_tensor_softmax_f32(tensor: &SvTensor) -> SvTensor {
     }
     let rows = values.len() / last;
     let mut output = Vec::with_capacity(values.len());
+    let mut exps = Vec::with_capacity(last);
     for row in 0..rows {
         let row_values = &values[row * last..(row + 1) * last];
         let mut maximum = row_values[0];
@@ -576,7 +598,7 @@ fn sv_tensor_softmax_f32(tensor: &SvTensor) -> SvTensor {
             }
         }
         let mut sum = 0.0f64;
-        let mut exps = Vec::with_capacity(last);
+        exps.clear();
         for &value in row_values {
             let exp = sv_exp_f64(value as f64 - maximum as f64);
             sum += exp;
@@ -585,7 +607,7 @@ fn sv_tensor_softmax_f32(tensor: &SvTensor) -> SvTensor {
         if sum == 0.0 || sum.is_nan() {
             sv_tensor_fail("softmax 归一化失败");
         }
-        for exp in exps {
+        for &exp in &exps {
             output.push((exp / sum) as f32);
         }
     }
@@ -608,6 +630,7 @@ fn sv_tensor_softmax_f64(tensor: &SvTensor) -> SvTensor {
     }
     let rows = values.len() / last;
     let mut output = Vec::with_capacity(values.len());
+    let mut exps = Vec::with_capacity(last);
     for row in 0..rows {
         let row_values = &values[row * last..(row + 1) * last];
         let mut maximum = row_values[0];
@@ -617,7 +640,7 @@ fn sv_tensor_softmax_f64(tensor: &SvTensor) -> SvTensor {
             }
         }
         let mut sum = 0.0f64;
-        let mut exps = Vec::with_capacity(last);
+        exps.clear();
         for &value in row_values {
             let exp = sv_exp_f64(value - maximum);
             sum += exp;
@@ -626,7 +649,7 @@ fn sv_tensor_softmax_f64(tensor: &SvTensor) -> SvTensor {
         if sum == 0.0 || sum.is_nan() {
             sv_tensor_fail("softmax 归一化失败");
         }
-        for exp in exps {
+        for &exp in &exps {
             output.push(exp / sum);
         }
     }

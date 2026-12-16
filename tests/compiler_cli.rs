@@ -129,6 +129,25 @@ fn run_compiles_and_executes_a_sylva_program() {
 }
 
 #[test]
+fn empty_cc_environment_variables_are_ignored() {
+    let project = TempProject::new();
+    let source = project.source("print(f\"answer={6 * 7}\")\n");
+    let output_path = project.0.join("answer.exe");
+    let output = Command::new(env!("CARGO_BIN_EXE_sylva"))
+        .arg("run")
+        .arg(&source)
+        .arg("-o")
+        .arg(&output_path)
+        .env("CC", "")
+        .env("SYLVA_CC", "   ")
+        .output()
+        .expect("Sylva CLI should start");
+    assert_success(&output);
+    assert!(stdout(&output).contains("answer=42"));
+    assert!(output_path.exists());
+}
+
+#[test]
 fn run_supports_all_v01_scalar_types_promotions_and_literal_radices() {
     let project = TempProject::new();
     let program = r#"

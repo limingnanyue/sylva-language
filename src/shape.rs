@@ -316,10 +316,7 @@ pub fn bind_signature_shape(
             TensorShape::DynamicAny => {
                 for dim in formal_dims {
                     if let DimSpec::Symbol(name) = dim {
-                        bindings
-                            .entry(name.clone())
-                            .and_modify(|existing| *existing = DimSpec::Dynamic)
-                            .or_insert(DimSpec::Dynamic);
+                        bindings.entry(name.clone()).or_insert(DimSpec::Dynamic);
                     }
                 }
                 Ok(())
@@ -529,5 +526,18 @@ mod tests {
             &mut bindings
         )
         .is_err());
+
+        let mut preserved = HashMap::new();
+        bind_signature_shape(&symbolic_shape(&["M"]), &static_shape(&[3]), &mut preserved).unwrap();
+        bind_signature_shape(
+            &symbolic_shape(&["M"]),
+            &TensorShape::DynamicAny,
+            &mut preserved,
+        )
+        .unwrap();
+        assert_eq!(
+            substitute_symbols(&symbolic_shape(&["M"]), &preserved),
+            static_shape(&[3])
+        );
     }
 }
