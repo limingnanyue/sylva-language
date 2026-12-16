@@ -1,11 +1,13 @@
 use crate::ast::{
-    AssignTarget, Expr, ExprKind, FStringPart, Function, Program, Span, Stmt, Type, VarId,
+    AssignTarget, DimSpec, Expr, ExprKind, FStringPart, Function, Program, Span, Stmt, TensorDtype,
+    TensorShape, Type, VarId,
 };
 use crate::literal::{
     float_literal_text, integer_bounds, is_float_literal, is_integer_literal, is_numeric_literal,
     signed_integer_literal, validate_float_text,
 };
-use std::collections::HashMap;
+use crate::shape;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug)]
 pub struct BindingInfo {
@@ -33,10 +35,15 @@ pub fn check(mut program: Program) -> Result<CheckedProgram, String> {
         next_binding: 0,
         loops: 0,
         current_return: None,
+        function_symbols: HashMap::new(),
+        current_formal_symbols: HashSet::new(),
     };
     for function in &program.functions {
-        if function.name == "print" {
-            return Err(error(function.span, "`print` 是内置函数，不能重新定义"));
+        if is_builtin_function(&function.name) {
+            return Err(error(
+                function.span,
+                format!("`{}` 是内置函数，不能重新定义", function.name),
+            ));
         }
         if checker.functions.contains_key(&function.name) {
             return Err(error(
@@ -54,8 +61,15 @@ pub fn check(mut program: Program) -> Result<CheckedProgram, String> {
         }
         let ret = function.return_type.clone().unwrap_or(Type::I64);
         if ret.contains_reference() {
-            return Err(error(function.span, "v0.1 不允许函数返回引用"));
+            return Err(error(function.span, "v0.2 不允许函数返回引用"));
         }
+        let mut symbols = HashSet::new();
+        for ty in params.iter().chain(std::iter::once(&ret)) {
+            collect_type_symbols(ty, &mut symbols);
+        }
+        checker
+            .function_symbols
+            .insert(function.name.clone(), symbols);
         checker
             .functions
             .insert(function.name.clone(), (params, ret));
@@ -68,6 +82,7 @@ pub fn check(mut program: Program) -> Result<CheckedProgram, String> {
     checker.scopes.push(HashMap::new());
     checker.current_return = None;
     checker.loops = 0;
+    checker.current_formal_symbols.clear();
     checker.check_statements(&mut program.statements)?;
     Ok(CheckedProgram {
         program,
@@ -83,6 +98,8 @@ struct Checker {
     next_binding: VarId,
     loops: usize,
     current_return: Option<Type>,
+    function_symbols: HashMap<String, HashSet<String>>,
+    current_formal_symbols: HashSet<String>,
 }
 
 impl Checker {
@@ -98,6 +115,11 @@ impl Checker {
             param.binding = binding;
         }
         let return_type = self.functions[&function.name].1.clone();
+        self.current_formal_symbols = self
+            .function_symbols
+            .get(&function.name)
+            .cloned()
+            .unwrap_or_default();
         self.current_return = Some(return_type.clone());
         self.loops = 0;
         self.check_statements(&mut function.body)?;
@@ -111,6 +133,7 @@ impl Checker {
             ));
         }
         self.current_return = None;
+        self.current_formal_symbols.clear();
         Ok(())
     }
 
@@ -169,13 +192,57 @@ impl Checker {
                     }
                     let actual =
                         self.check_expr(value, Some(&annotation), annotation.is_reference())?;
-                    if !compatible(&annotation, &actual) {
+                    if annotation.is_tensor() {
+                        let Type::Tensor {
+                            dtype: annotation_dtype,
+                            shape: annotation_shape,
+                        } = &annotation
+                        else {
+                            unreachable!()
+                        };
+                        let Type::Tensor {
+                            dtype: actual_dtype,
+                            shape: actual_shape,
+                        } = &actual
+                        else {
+                            return Err(error(
+                                *span,
+                                format!("变量 `{name}` 标注为 {annotation}，但初始值是 {actual}"),
+                            ));
+                        };
+                        if annotation_dtype != actual_dtype {
+                            return Err(error(
+                                *span,
+                                format!(
+                                    "变量 `{name}` 标注为 {annotation}，但初始化 Tensor 的元素类型是 {actual_dtype}"
+                                ),
+                            ));
+                        }
+                        let resolved_shape = shape::unify_annotation(
+                            annotation_shape,
+                            actual_shape,
+                            &self.current_formal_symbols,
+                        )
+                        .map_err(|err| {
+                            error(
+                                *span,
+                                format!(
+                                    "变量 `{name}` 的形状标注 {annotation} 与初始值 {actual} 不匹配：{err}"
+                                ),
+                            )
+                        })?;
+                        Type::Tensor {
+                            dtype: annotation_dtype.clone(),
+                            shape: resolved_shape,
+                        }
+                    } else if !compatible(&annotation, &actual) {
                         return Err(error(
                             *span,
                             format!("变量 `{name}` 标注为 {}，但初始值是 {}", annotation, actual),
                         ));
+                    } else {
+                        annotation
                     }
-                    annotation
                 } else {
                     let allow_ref = matches!(value.kind, ExprKind::Ref { .. });
                     let actual = self.check_expr(value, None, allow_ref)?;
@@ -229,16 +296,38 @@ impl Checker {
                 if op != "=" && !matches!(op.as_str(), "+=" | "-=" | "*=" | "/=" | "%=" | "//=") {
                     return Err(error(*span, format!("不支持赋值运算符 `{op}`")));
                 }
-                let actual = self.check_expr(value, Some(&target_type), false)?;
-                if op == "=" {
-                    if !compatible(&target_type, &actual) {
+                if target_type.is_tensor() {
+                    if op == "=" {
+                        let actual = self.check_expr(value, Some(&target_type), false)?;
+                        self.ensure_tensor_assignable(&target_type, &actual)
+                            .map_err(|err| {
+                                error(
+                                    *span,
+                                    format!(
+                                        "不能把 {actual} 赋给类型为 {target_type} 的 Tensor：{err}"
+                                    ),
+                                )
+                            })?;
+                    } else if matches!(op.as_str(), "%=" | "//=") {
                         return Err(error(
                             *span,
-                            format!("不能把 {} 赋给类型为 {} 的变量", actual, target_type),
+                            format!("`{op}` 不支持 Tensor；Tensor 复合赋值仅支持 +=、-=、*=、/="),
                         ));
+                    } else {
+                        self.check_tensor_compound_operator(op, &target_type, value, *span)?;
                     }
                 } else {
-                    check_compound_operator(op, &target_type, &actual, *span)?;
+                    let actual = self.check_expr(value, Some(&target_type), false)?;
+                    if op == "=" {
+                        if !compatible(&target_type, &actual) {
+                            return Err(error(
+                                *span,
+                                format!("不能把 {} 赋给类型为 {} 的变量", actual, target_type),
+                            ));
+                        }
+                    } else {
+                        check_compound_operator(op, &target_type, &actual, *span)?;
+                    }
                 }
             }
             Stmt::Expr(expr) => {
@@ -255,7 +344,17 @@ impl Checker {
                     }
                 } else if let Some(value) = value {
                     let actual = self.check_expr(value, Some(&expected), false)?;
-                    if !compatible(&expected, &actual) {
+                    if expected.is_tensor() {
+                        self.ensure_tensor_assignable(&expected, &actual)
+                            .map_err(|err| {
+                                error(
+                                    *span,
+                                    format!(
+                                        "函数返回类型是 {expected}，但 return 返回 {actual}：{err}"
+                                    ),
+                                )
+                            })?;
+                    } else if !compatible(&expected, &actual) {
                         return Err(error(
                             *span,
                             format!("函数返回类型是 {}，但 return 返回 {}", expected, actual),
@@ -344,6 +443,95 @@ impl Checker {
         result
     }
 
+    fn ensure_tensor_assignable(&self, target: &Type, actual: &Type) -> Result<(), String> {
+        let Type::Tensor {
+            dtype: target_dtype,
+            shape: target_shape,
+        } = target
+        else {
+            return Err(format!("目标类型 {target} 不是 Tensor"));
+        };
+        let Type::Tensor {
+            dtype: actual_dtype,
+            shape: actual_shape,
+        } = actual
+        else {
+            return Err(format!("收到非 Tensor 类型 {actual}"));
+        };
+        if target_dtype != actual_dtype {
+            return Err(format!(
+                "Tensor 元素类型不匹配：需要 {target_dtype}，实际为 {actual_dtype}"
+            ));
+        }
+        shape::unify_annotation(target_shape, actual_shape, &self.current_formal_symbols)
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+    }
+
+    fn check_tensor_compound_operator(
+        &mut self,
+        op: &str,
+        target: &Type,
+        value: &mut Expr,
+        span: Span,
+    ) -> Result<(), String> {
+        let Type::Tensor {
+            dtype,
+            shape: target_shape,
+        } = target
+        else {
+            unreachable!()
+        };
+        let hint = Type::Tensor {
+            dtype: dtype.clone(),
+            shape: TensorShape::DynamicAny,
+        };
+        let rhs_type = self.check_expr(value, Some(&hint), false)?;
+        if let Type::Tensor {
+            dtype: rhs_dtype,
+            shape: rhs_shape,
+        } = &rhs_type
+        {
+            if rhs_dtype != dtype {
+                return Err(error(
+                    span,
+                    format!(
+                        "Tensor `{op}` 要求两侧元素类型一致：左侧为 {dtype}，右侧为 {rhs_dtype}"
+                    ),
+                ));
+            }
+            let result_shape = shape::broadcast_shape(target_shape, rhs_shape)
+                .map_err(|err| error(span, format!("Tensor `{op}` 广播形状失败：{err}")))?;
+            shape::unify_annotation(target_shape, &result_shape, &self.current_formal_symbols)
+                .map_err(|err| {
+                    error(
+                        span,
+                        format!(
+                            "Tensor `{op}` 的结果形状 {result_shape} 不能赋回类型 {target}：{err}"
+                        ),
+                    )
+                })?;
+            return Ok(());
+        }
+        if rhs_type.is_numeric() {
+            let scalar_type = scalar_type_for_dtype(dtype);
+            let actual = self.check_expr(value, Some(&scalar_type), false)?;
+            if !compatible(&scalar_type, &actual) {
+                return Err(error(
+                    span,
+                    format!(
+                        "Tensor `{op}` 的标量右侧需要可转换为 {scalar_type} 的数值，收到 {actual}"
+                    ),
+                ));
+            }
+            return Ok(());
+        }
+        Err(error(
+            span,
+            format!("Tensor `{op}` 右侧必须是同 dtype 的 Tensor 或兼容数值标量，收到 {rhs_type}"),
+        ))
+    }
+
     fn check_expr(
         &mut self,
         expression: &mut Expr,
@@ -389,7 +577,8 @@ impl Checker {
             }
             ExprKind::Unary { op, value } => {
                 let op_text = op.clone();
-                let value_type = self.check_expr(value, None, false)?;
+                let hint = tensor_dtype_hint(expected);
+                let value_type = self.check_expr(value, hint.as_ref(), false)?;
                 match op_text.as_str() {
                     "not" if value_type == Type::Bool => Type::Bool,
                     "not" => return Err(error(expression.span, "not 只能用于 bool")),
@@ -403,8 +592,9 @@ impl Checker {
                         }
                         value_type
                     }
+                    "+" | "-" if value_type.is_tensor() => value_type,
                     _ if op_text == "+" || op_text == "-" => {
-                        return Err(error(expression.span, "一元 + 或 - 只能用于数值"))
+                        return Err(error(expression.span, "一元 + 或 - 只能用于数值或 Tensor"))
                     }
                     _ => {
                         return Err(error(
@@ -434,7 +624,7 @@ impl Checker {
                     return Err(error(expression.span, "不能借用 void 表达式"));
                 }
                 if operand_type.is_reference() {
-                    return Err(error(expression.span, "v0.1 不支持嵌套引用"));
+                    return Err(error(expression.span, "v0.2 不支持嵌套引用"));
                 }
                 let actual = Type::Ref {
                     mutable,
@@ -478,6 +668,25 @@ impl Checker {
                 };
                 *inner
             }
+            ExprKind::TensorLiteral(items) => {
+                self.check_tensor_literal(items, expected, expression.span)?
+            }
+            ExprKind::Transpose { value } => {
+                let hint = tensor_dtype_hint(expected);
+                let value_type = self.check_expr(value, hint.as_ref(), false)?;
+                let Type::Tensor { dtype, shape } = value_type else {
+                    return Err(error(
+                        expression.span,
+                        format!(".T 只能用于 Tensor，实际类型为 {value_type}"),
+                    ));
+                };
+                let transposed = shape::transpose_shape(&shape)
+                    .map_err(|err| error(expression.span, err.to_string()))?;
+                Type::Tensor {
+                    dtype,
+                    shape: transposed,
+                }
+            }
             ExprKind::Call { name, args } => {
                 if name == "print" {
                     for arg in args {
@@ -493,6 +702,8 @@ impl Checker {
                         }
                     }
                     Type::Void
+                } else if is_tensor_builtin(name) {
+                    self.check_tensor_builtin(name, args, expression.span, expected)?
                 } else {
                     let Some((params, ret)) = self.functions.get(name).cloned() else {
                         return Err(error(expression.span, format!("函数 `{name}` 尚未定义")));
@@ -507,12 +718,54 @@ impl Checker {
                             ),
                         ));
                     }
+                    let mut shape_bindings = HashMap::new();
                     for (index, (param, arg)) in params.iter().zip(args.iter_mut()).enumerate() {
                         if param.is_reference() {
                             self.check_ref_argument(arg, param, name, index)?;
                         } else {
                             let actual = self.check_expr(arg, Some(param), false)?;
-                            if !compatible(param, &actual) {
+                            if let Type::Tensor {
+                                dtype: param_dtype,
+                                shape: param_shape,
+                            } = param
+                            {
+                                let Type::Tensor {
+                                    dtype: actual_dtype,
+                                    shape: actual_shape,
+                                } = &actual
+                                else {
+                                    return Err(error(
+                                        arg.span,
+                                        format!(
+                                            "函数 `{name}` 的第 {} 个参数需要 {param}，收到 {actual}",
+                                            index + 1
+                                        ),
+                                    ));
+                                };
+                                if param_dtype != actual_dtype {
+                                    return Err(error(
+                                        arg.span,
+                                        format!(
+                                            "函数 `{name}` 的第 {} 个参数需要 {param}，但 Tensor 元素类型为 {actual_dtype}",
+                                            index + 1
+                                        ),
+                                    ));
+                                }
+                                shape::bind_signature_shape(
+                                    param_shape,
+                                    actual_shape,
+                                    &mut shape_bindings,
+                                )
+                                .map_err(|err| {
+                                    error(
+                                        arg.span,
+                                        format!(
+                                            "函数 `{name}` 的第 {} 个参数形状不匹配：{err}",
+                                            index + 1
+                                        ),
+                                    )
+                                })?;
+                            } else if !compatible(param, &actual) {
                                 return Err(error(
                                     arg.span,
                                     format!(
@@ -525,12 +778,297 @@ impl Checker {
                             }
                         }
                     }
-                    ret
+                    match ret {
+                        Type::Tensor { dtype, shape } => Type::Tensor {
+                            dtype,
+                            shape: shape::substitute_symbols(&shape, &shape_bindings),
+                        },
+                        other => other,
+                    }
                 }
             }
         };
         expression.ty = Some(ty.clone());
         Ok(ty)
+    }
+
+    fn infer_tensor_literal_rows(
+        &mut self,
+        items: &mut [Expr],
+        dtype: &TensorDtype,
+    ) -> Result<Vec<usize>, String> {
+        if items.is_empty() {
+            return Ok(vec![0]);
+        }
+        let first_is_list = matches!(items[0].kind, ExprKind::TensorLiteral(_));
+        if first_is_list {
+            let mut child_shape: Option<Vec<usize>> = None;
+            for item in items.iter_mut() {
+                let ExprKind::TensorLiteral(children) = &mut item.kind else {
+                    return Err(error(
+                        item.span,
+                        "Tensor 字面量每一行的嵌套深度必须一致，不能混合列表与标量",
+                    ));
+                };
+                let shape = self.infer_tensor_literal_rows(children, dtype)?;
+                if let Some(expected) = &child_shape {
+                    if *expected != shape {
+                        return Err(error(
+                            item.span,
+                            format!(
+                                "Tensor 字面量各行形状必须一致：前一行形状为 ({}), 当前行形状为 ({})",
+                                expected
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", "),
+                                shape
+                                    .iter()
+                                    .map(ToString::to_string)
+                                    .collect::<Vec<_>>()
+                                    .join(", ")
+                            ),
+                        ));
+                    }
+                } else {
+                    child_shape = Some(shape.clone());
+                }
+                item.ty = Some(Type::Tensor {
+                    dtype: dtype.clone(),
+                    shape: shape::tensor_shape_from_static(shape),
+                });
+            }
+            let mut outer = vec![items.len()];
+            outer.extend(child_shape.unwrap_or_default());
+            Ok(outer)
+        } else {
+            let scalar_type = scalar_type_for_dtype(dtype);
+            for item in items.iter_mut() {
+                if matches!(item.kind, ExprKind::TensorLiteral(_)) {
+                    return Err(error(
+                        item.span,
+                        "Tensor 字面量每一行的嵌套深度必须一致，不能混合标量与列表",
+                    ));
+                }
+                let actual = self.check_expr(item, Some(&scalar_type), false)?;
+                if !actual.is_numeric() || !compatible(&scalar_type, &actual) {
+                    return Err(error(
+                        item.span,
+                        format!(
+                            "Tensor 字面量元素必须是可转换为 {scalar_type} 的数值，收到 {actual}"
+                        ),
+                    ));
+                }
+            }
+            Ok(vec![items.len()])
+        }
+    }
+
+    fn check_tensor_literal(
+        &mut self,
+        items: &mut [Expr],
+        expected: Option<&Type>,
+        span: Span,
+    ) -> Result<Type, String> {
+        let dtype = expected_tensor_dtype(expected).unwrap_or(TensorDtype::F32);
+        let dims = self.infer_tensor_literal_rows(items, &dtype)?;
+        let actual_shape = shape::tensor_shape_from_static(dims);
+        if let Some(Type::Tensor {
+            shape: expected_shape,
+            ..
+        }) = expected
+        {
+            if !shape::literal_matches_expected(expected_shape, &actual_shape) {
+                return Err(error(
+                    span,
+                    format!("Tensor 字面量形状 {actual_shape} 与期望形状 {expected_shape} 不匹配"),
+                ));
+            }
+        }
+        Ok(Type::Tensor {
+            dtype,
+            shape: actual_shape,
+        })
+    }
+
+    fn check_dim_arguments(
+        &mut self,
+        args: &mut [Expr],
+        builtin: &str,
+        span: Span,
+    ) -> Result<TensorShape, String> {
+        if args.is_empty() {
+            return Err(error(span, format!("`{builtin}` 至少需要 1 个维度参数")));
+        }
+        let mut dims = Vec::with_capacity(args.len());
+        for arg in args {
+            let ty = self.check_expr(arg, Some(&Type::I64), false)?;
+            if !compatible(&Type::I64, &ty) {
+                return Err(error(
+                    arg.span,
+                    format!("`{builtin}` 的维度参数必须是可安全提升为 i64 的非负整数，收到 {ty}"),
+                ));
+            }
+            let dim = match signed_integer_literal(arg) {
+                Some(result) => {
+                    let value = result?;
+                    if value < 0 {
+                        return Err(error(
+                            arg.span,
+                            format!("`{builtin}` 的维度不能为负数：{value}"),
+                        ));
+                    }
+                    let value = usize::try_from(value).map_err(|_| {
+                        error(arg.span, format!("维度 {value} 超出当前平台可表示范围"))
+                    })?;
+                    DimSpec::Static(value)
+                }
+                None => DimSpec::Dynamic,
+            };
+            dims.push(dim);
+        }
+        Ok(TensorShape::Known(dims))
+    }
+
+    fn check_tensor_builtin(
+        &mut self,
+        name: &str,
+        args: &mut [Expr],
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Result<Type, String> {
+        match name {
+            "zeros" | "ones" => {
+                if args.is_empty() {
+                    return Err(error(span, format!("`{name}` 至少需要 1 个维度参数")));
+                }
+                let dtype = expected_tensor_dtype(expected).unwrap_or(TensorDtype::F32);
+                let shape = self.check_dim_arguments(args, name, span)?;
+                Ok(Type::Tensor { dtype, shape })
+            }
+            "full" => {
+                if args.len() < 2 {
+                    return Err(error(
+                        span,
+                        "`full` 需要至少 1 个维度参数和 1 个填充值，例如 `full(2, 3, 7.0)`",
+                    ));
+                }
+                let split = args.len() - 1;
+                let (dim_args, fill_args) = args.split_at_mut(split);
+                let fill = &mut fill_args[0];
+                let dtype = match expected_tensor_dtype(expected) {
+                    Some(dtype) => dtype,
+                    None => self.infer_fill_tensor_dtype(fill),
+                };
+                let shape = self.check_dim_arguments(dim_args, name, span)?;
+                let scalar_type = scalar_type_for_dtype(&dtype);
+                let actual = self.check_expr(fill, Some(&scalar_type), false)?;
+                if !actual.is_numeric() || !compatible(&scalar_type, &actual) {
+                    return Err(error(
+                        fill.span,
+                        format!("`full` 的填充值必须可转换为 {scalar_type}，收到 {actual}"),
+                    ));
+                }
+                Ok(Type::Tensor { dtype, shape })
+            }
+            "reshape" => {
+                if args.len() < 2 {
+                    return Err(error(
+                        span,
+                        "`reshape` 需要 1 个 Tensor 和至少 1 个目标维度参数",
+                    ));
+                }
+                let expected_dtype = expected_tensor_dtype(expected).unwrap_or(TensorDtype::F32);
+                let source_hint = Type::Tensor {
+                    dtype: expected_dtype,
+                    shape: TensorShape::DynamicAny,
+                };
+                let (source_expr, dim_args) = args.split_first_mut().unwrap();
+                let source_type = self.check_expr(source_expr, Some(&source_hint), false)?;
+                let Type::Tensor {
+                    dtype,
+                    shape: source_shape,
+                } = source_type
+                else {
+                    return Err(error(
+                        source_expr.span,
+                        format!("`reshape` 的第一个参数必须是 Tensor，收到 {source_type}"),
+                    ));
+                };
+                let target_shape = self.check_dim_arguments(dim_args, name, span)?;
+                shape::validate_reshape(&source_shape, &target_shape)
+                    .map_err(|err| error(span, err.to_string()))?;
+                Ok(Type::Tensor {
+                    dtype,
+                    shape: target_shape,
+                })
+            }
+            "sum" | "mean" => {
+                if args.len() != 1 {
+                    return Err(error(
+                        span,
+                        format!("`{name}` 在 v0.2 测试版需要恰好 1 个 Tensor 参数"),
+                    ));
+                }
+                let hint = match expected {
+                    Some(Type::F32) => Some(Type::Tensor {
+                        dtype: TensorDtype::F32,
+                        shape: TensorShape::DynamicAny,
+                    }),
+                    Some(Type::F64) => Some(Type::Tensor {
+                        dtype: TensorDtype::F64,
+                        shape: TensorShape::DynamicAny,
+                    }),
+                    _ => None,
+                };
+                let arg_type = self.check_expr(&mut args[0], hint.as_ref(), false)?;
+                let Type::Tensor { dtype, .. } = arg_type else {
+                    return Err(error(
+                        args[0].span,
+                        format!("`{name}` 需要 Tensor 参数，收到 {arg_type}"),
+                    ));
+                };
+                Ok(scalar_type_for_dtype(&dtype))
+            }
+            "relu" | "silu" | "softmax" => {
+                if args.len() != 1 {
+                    return Err(error(
+                        span,
+                        format!("`{name}` 在 v0.2 测试版需要恰好 1 个 Tensor 参数"),
+                    ));
+                }
+                let hint = tensor_dtype_hint(expected);
+                let arg_type = self.check_expr(&mut args[0], hint.as_ref(), false)?;
+                let Type::Tensor { dtype, shape } = arg_type else {
+                    return Err(error(
+                        args[0].span,
+                        format!("`{name}` 需要 Tensor 参数，收到 {arg_type}"),
+                    ));
+                };
+                if name == "softmax" {
+                    if let TensorShape::Known(dims) = &shape {
+                        if dims.is_empty() {
+                            return Err(error(args[0].span, "`softmax` 需要至少 1 维的 Tensor"));
+                        }
+                    }
+                }
+                Ok(Type::Tensor { dtype, shape })
+            }
+            _ => Err(error(span, format!("内部错误：未知 Tensor 内建 `{name}`"))),
+        }
+    }
+
+    fn infer_fill_tensor_dtype(&self, fill: &Expr) -> TensorDtype {
+        if let ExprKind::Name(name) = &fill.kind {
+            if let Some(binding) = self.lookup(name) {
+                match binding.ty {
+                    Type::F64 => return TensorDtype::F64,
+                    Type::F32 => return TensorDtype::F32,
+                    _ => {}
+                }
+            }
+        }
+        TensorDtype::F32
     }
 
     fn check_integer_literal(
@@ -603,10 +1141,15 @@ impl Checker {
             return Ok(Type::Bool);
         }
         if op == "@" {
-            return Err(error(span, "矩阵乘法 `@` 将在 Tensor 里程碑实现"));
+            let hint = tensor_dtype_hint(expected);
+            let left_type = self.check_expr(left, hint.as_ref(), false)?;
+            let right_type = self.check_expr(right, hint.as_ref(), false)?;
+            return self.finish_tensor_matmul(&left_type, &right_type, span);
         }
         let left_literal = is_numeric_literal(left);
         let right_literal = is_numeric_literal(right);
+        let left_inferable_tensor = is_dtype_inferable_tensor_expr(left);
+        let right_inferable_tensor = is_dtype_inferable_tensor_expr(right);
         let (left_type, right_type) = if left_literal && right_literal {
             let chosen = match expected {
                 Some(ty) if ty.is_numeric() => ty.clone(),
@@ -623,21 +1166,42 @@ impl Checker {
             (left_type, right_type)
         } else if left_literal {
             let right_type = self.check_expr(right, None, false)?;
-            if !right_type.is_numeric() {
-                return Err(error(span, format!("运算符 `{op}` 只支持数值")));
-            }
-            let left_type = self.check_expr(left, Some(&right_type), false)?;
+            let left_type = if right_type.is_numeric() {
+                self.check_expr(left, Some(&right_type), false)?
+            } else {
+                self.check_expr(left, None, false)?
+            };
             (left_type, right_type)
         } else if right_literal {
             let left_type = self.check_expr(left, None, false)?;
-            if !left_type.is_numeric() {
-                return Err(error(span, format!("运算符 `{op}` 只支持数值")));
-            }
-            let right_type = self.check_expr(right, Some(&left_type), false)?;
+            let right_type = if left_type.is_numeric() {
+                self.check_expr(right, Some(&left_type), false)?
+            } else {
+                self.check_expr(right, None, false)?
+            };
+            (left_type, right_type)
+        } else if left_inferable_tensor && !right_inferable_tensor {
+            let right_type = self.check_expr(right, None, false)?;
+            let hint = if right_type.is_tensor() {
+                tensor_dtype_hint(Some(&right_type))
+            } else {
+                tensor_dtype_hint(expected)
+            };
+            let left_type = self.check_expr(left, hint.as_ref(), false)?;
+            (left_type, right_type)
+        } else if !left_inferable_tensor && right_inferable_tensor {
+            let left_type = self.check_expr(left, None, false)?;
+            let hint = if left_type.is_tensor() {
+                tensor_dtype_hint(Some(&left_type))
+            } else {
+                tensor_dtype_hint(expected)
+            };
+            let right_type = self.check_expr(right, hint.as_ref(), false)?;
             (left_type, right_type)
         } else {
-            let left_type = self.check_expr(left, None, false)?;
-            let right_type = self.check_expr(right, None, false)?;
+            let hint = tensor_dtype_hint(expected);
+            let left_type = self.check_expr(left, hint.as_ref(), false)?;
+            let right_type = self.check_expr(right, hint.as_ref(), false)?;
             (left_type, right_type)
         };
 
@@ -646,6 +1210,24 @@ impl Checker {
         }
         if !matches!(op, "+" | "-" | "*" | "/" | "//" | "%") {
             return Err(error(span, format!("不支持的运算符 `{op}`")));
+        }
+        if left_type.is_tensor() || right_type.is_tensor() {
+            if matches!(op, "//" | "%") {
+                return Err(error(
+                    span,
+                    format!("Tensor 不支持 `{op}`；请使用逐元素 `+ - * /` 或矩阵乘 `@`"),
+                ));
+            }
+            let (left_type, right_type) = if left_type.is_tensor() && !right_type.is_tensor() {
+                let right_type = self.check_scalar_for_tensor(right, &left_type, span)?;
+                (left_type, right_type)
+            } else if right_type.is_tensor() && !left_type.is_tensor() {
+                let left_type = self.check_scalar_for_tensor(left, &right_type, span)?;
+                (left_type, right_type)
+            } else {
+                (left_type, right_type)
+            };
+            return self.finish_tensor_arithmetic(op, &left_type, &right_type, span);
         }
         if !left_type.is_numeric() || !right_type.is_numeric() {
             return Err(error(span, format!("运算符 `{op}` 只支持数值")));
@@ -673,6 +1255,137 @@ impl Checker {
             }
         } else {
             Ok(common)
+        }
+    }
+
+    fn check_scalar_for_tensor(
+        &mut self,
+        expression: &mut Expr,
+        tensor_type: &Type,
+        span: Span,
+    ) -> Result<Type, String> {
+        let Type::Tensor { dtype, .. } = tensor_type else {
+            return Err(error(span, "内部错误：expected Tensor type"));
+        };
+        let scalar_type = scalar_type_for_dtype(dtype);
+        let actual = self.check_expr(expression, Some(&scalar_type), false)?;
+        if actual.is_tensor() || !actual.is_numeric() || !compatible(&scalar_type, &actual) {
+            return Err(error(
+                expression.span,
+                format!("Tensor 与标量运算要求标量可转换为 {scalar_type}，收到 {actual}"),
+            ));
+        }
+        Ok(actual)
+    }
+
+    fn finish_tensor_arithmetic(
+        &self,
+        op: &str,
+        left_type: &Type,
+        right_type: &Type,
+        span: Span,
+    ) -> Result<Type, String> {
+        match (left_type, right_type) {
+            (
+                Type::Tensor {
+                    dtype: left_dtype,
+                    shape: left_shape,
+                },
+                Type::Tensor {
+                    dtype: right_dtype,
+                    shape: right_shape,
+                },
+            ) => {
+                if left_dtype != right_dtype {
+                    return Err(error(
+                        span,
+                        format!(
+                            "Tensor `{op}` 两侧元素类型必须一致：左侧为 {left_dtype}，右侧为 {right_dtype}"
+                        ),
+                    ));
+                }
+                let result_shape = shape::broadcast_shape(left_shape, right_shape)
+                    .map_err(|err| error(span, format!("Tensor `{op}` 形状错误：{err}")))?;
+                Ok(Type::Tensor {
+                    dtype: left_dtype.clone(),
+                    shape: result_shape,
+                })
+            }
+            (Type::Tensor { dtype, shape }, scalar) if scalar.is_numeric() => {
+                let scalar_type = scalar_type_for_dtype(dtype);
+                if !compatible(&scalar_type, scalar) {
+                    return Err(error(
+                        span,
+                        format!(
+                            "Tensor `{op}` 的标量操作数需要可转换为 {scalar_type}，收到 {scalar}"
+                        ),
+                    ));
+                }
+                Ok(Type::Tensor {
+                    dtype: dtype.clone(),
+                    shape: shape.clone(),
+                })
+            }
+            (scalar, Type::Tensor { dtype, shape }) if scalar.is_numeric() => {
+                let scalar_type = scalar_type_for_dtype(dtype);
+                if !compatible(&scalar_type, scalar) {
+                    return Err(error(
+                        span,
+                        format!(
+                            "Tensor `{op}` 的标量操作数需要可转换为 {scalar_type}，收到 {scalar}"
+                        ),
+                    ));
+                }
+                Ok(Type::Tensor {
+                    dtype: dtype.clone(),
+                    shape: shape.clone(),
+                })
+            }
+            _ => Err(error(
+                span,
+                format!(
+                    "运算符 `{op}` 不能用于 {left_type} 与 {right_type}；Tensor 运算要求两侧为同 dtype Tensor 或一侧为兼容数值标量"
+                ),
+            )),
+        }
+    }
+
+    fn finish_tensor_matmul(
+        &self,
+        left_type: &Type,
+        right_type: &Type,
+        span: Span,
+    ) -> Result<Type, String> {
+        match (left_type, right_type) {
+            (
+                Type::Tensor {
+                    dtype: left_dtype,
+                    shape: left_shape,
+                },
+                Type::Tensor {
+                    dtype: right_dtype,
+                    shape: right_shape,
+                },
+            ) => {
+                if left_dtype != right_dtype {
+                    return Err(error(
+                        span,
+                        format!(
+                            "矩阵乘法 `@` 两侧元素类型必须一致：左侧为 {left_dtype}，右侧为 {right_dtype}"
+                        ),
+                    ));
+                }
+                let result_shape = shape::matmul_shape(left_shape, right_shape)
+                    .map_err(|err| error(span, err.to_string()))?;
+                Ok(Type::Tensor {
+                    dtype: left_dtype.clone(),
+                    shape: result_shape,
+                })
+            }
+            _ => Err(error(
+                span,
+                format!("矩阵乘法 `@` 需要两侧都是 Tensor，收到 {left_type} 与 {right_type}"),
+            )),
         }
     }
 
@@ -718,6 +1431,58 @@ impl Checker {
             ));
         }
         Ok(())
+    }
+}
+
+pub fn is_tensor_builtin(name: &str) -> bool {
+    matches!(
+        name,
+        "zeros" | "ones" | "full" | "reshape" | "sum" | "mean" | "relu" | "silu" | "softmax"
+    )
+}
+
+pub fn is_builtin_function(name: &str) -> bool {
+    name == "print" || is_tensor_builtin(name)
+}
+
+fn is_dtype_inferable_tensor_expr(expression: &Expr) -> bool {
+    match &expression.kind {
+        ExprKind::TensorLiteral(_) | ExprKind::Transpose { .. } => true,
+        ExprKind::Unary { value, .. } => is_dtype_inferable_tensor_expr(value),
+        ExprKind::Call { name, .. } => matches!(
+            name.as_str(),
+            "zeros" | "ones" | "full" | "reshape" | "relu" | "silu" | "softmax"
+        ),
+        _ => false,
+    }
+}
+
+fn expected_tensor_dtype(expected: Option<&Type>) -> Option<TensorDtype> {
+    match expected {
+        Some(Type::Tensor { dtype, .. }) => Some(dtype.clone()),
+        _ => None,
+    }
+}
+
+fn tensor_dtype_hint(expected: Option<&Type>) -> Option<Type> {
+    expected_tensor_dtype(expected).map(|dtype| Type::Tensor {
+        dtype,
+        shape: TensorShape::DynamicAny,
+    })
+}
+
+fn scalar_type_for_dtype(dtype: &TensorDtype) -> Type {
+    match dtype {
+        TensorDtype::F32 => Type::F32,
+        TensorDtype::F64 => Type::F64,
+    }
+}
+
+fn collect_type_symbols(ty: &Type, symbols: &mut HashSet<String>) {
+    match ty {
+        Type::Tensor { shape, .. } => shape::collect_shape_symbols(shape, symbols),
+        Type::Ref { inner, .. } => collect_type_symbols(inner, symbols),
+        _ => {}
     }
 }
 

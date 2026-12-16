@@ -6,7 +6,7 @@
 
 ## Windows x64 发布包内置工具链
 
-为满足 v0.1 “解压即用、无需单独安装 Rust/MSVC”的发布目标，`sylva-0.1.1-windows-x64.zip` 内含未修改的固定版本 Rust 工具链组件子集（版本与提交号记录在包内 `licenses/RUST-TOOLCHAIN.txt`）：
+为满足 v0.2 测试版“解压即用、无需单独安装 Rust/MSVC”的发布目标，`sylva-0.2.0-test.1-windows-x64.zip` 内含未修改的固定版本 Rust 工具链组件子集（版本与提交号记录在包内 `licenses/RUST-TOOLCHAIN.txt`）：
 
 | 组件 | 发布包内文件 | 来源项目 | 许可证/声明 |
 | --- | --- | --- | --- |

@@ -2,68 +2,79 @@
 
 **Read and write like Python, control like Rust, run like C++.**
 
-Sylva 是一门 Windows 优先的静态编译语言。v0.1.1 提供可独立使用的 Windows x64 工具链：解压后即可检查、编译并运行 Sylva 程序，生成原生 `.exe` 与 PDB 调试符号，无需另外安装 Rust、Cargo 或 Visual Studio。
+Sylva 是一门 Windows 优先的静态编译语言。当前 `v0.2.0-test.1` 是 Tensor CPU 测试预发布版：在保持 v0.1 标量语言与独立 Windows 工具链的基础上，加入原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活。
 
-## v0.1.1 已实现
+## v0.2.0-test.1 新增能力
 
-- 缩进敏感语法、`#` 行注释、可嵌套 `/* ... */` 块注释与 UTF-8/BOM 源码。
-- `i32`、`i64`、`u32`、`u64`、`f32`、`f64`、`bool`、`string`、`void` 类型，以及 `&T` / `&mut T` 引用。
-- 局部变量类型推断、上下文数值字面量、范围检查与安全的数值提升。
-- 十进制、十六进制、八进制、二进制整数，下划线分隔，浮点数，转义字符串、raw string 和 f-string。
-- `def`、`return`、`if/elif/else`、`while`、`for ... in range(...)`（含正负步长）、`break`、`continue`。
-- 变量与解引用赋值、算术/比较/逻辑运算、复合赋值、函数调用与递归。
-- 基于活跃性分析的区域借用检查：共享借用、独占可变借用、临时借用、重借用与 NLL 风格的借用结束。
-- Windows 默认 Rust 后端生成原生 `.exe` 与 PDB；可选 C11 后端与 `--emit-c` 源码导出。
-- 面向正常程序、错误路径与便携工具链的自动化测试和发布脚本。
+- 原生 Tensor 类型：`Tensor[f32, (2, 3)]`、`Tensor[f64, (M, N)]` 与完全动态形状 `Tensor[f32, *]`。
+- 嵌套数值列表张量字面量；`zeros`、`ones`、`full`、`reshape` 创建/变形内建。
+- 逐元素 `+ - * /`、一元 `-`、复合赋值 `+= -= *= /=`，支持 NumPy 风格广播及 Tensor-标量运算。
+- `@` 矩阵乘（二维矩阵及一维向量/二维矩阵组合）、`.T` 二维转置。
+- `sum`、`mean`、`relu`、`silu`、`softmax`（最后一维，减最大值稳定实现）。
+- 静态/动态形状分析：静态维度在 `check` 阶段报错，动态形状在运行时输出 `Sylva tensor runtime error` 并以状态码 1 退出。
+- 默认 Rust 后端 CPU 运行时：row-major 连续 `Vec<f32>` / `Vec<f64>`，Windows `no_std + alloc` 与 Linux `std` 双路径，不引入第三方 crate。
+- `examples/tensor_demo.syl` 完整 MLP 前向 Demo；`bench/tensor_matmul.syl` 提供 128×128 CPU 基线。
+- 原有 v0.1 标量语言、区域借用检查、raw string、f-string、`.exe` + `.pdb` 与可选 C11 后端全部保留；C11 后端遇到 Tensor 时返回明确的不支持诊断。
 
-## 下载与使用
+v0.1.1 仍是当前稳定基线；v0.2 测试版用于验证 Tensor 语义与 CPU 运行时，稳定正式版将在收集测试反馈并完成进一步稳定性与性能验证后发布。
 
-Windows x64 用户请前往 [v0.1.1 Release](https://github.com/limingnanyue/sylva-language/releases/tag/v0.1.1) 下载：
+## 下载与使用（Windows x64）
 
-- `sylva-0.1.1-windows-x64.zip`：独立可用的编译器与内置编译工具链。
-- `sylva-0.1.1-windows-x64.zip.sha256`：压缩包 SHA-256 校验值。
-- `sylva-0.1.1-source.zip` / `.tar.gz`：对应版本的源码归档。
+Windows x64 用户请前往 [v0.2.0-test.1 预发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0-test.1) 下载：
 
-解压后无需安装步骤，在解压目录打开终端即可：
+- `sylva-0.2.0-test.1-windows-x64.zip`：独立可用的编译器、Tensor CPU 运行时与内置编译工具链。
+- `sylva-0.2.0-test.1-windows-x64.zip.sha256`：压缩包 SHA-256。
+- `sylva-0.2.0-test.1-source.zip` / `.tar.gz`：测试版源码归档与校验文件。
+
+解压后无需安装 Rust、Cargo、Visual Studio 或 Windows SDK：
 
 ```powershell
 .\sylva.exe --version
-.\sylva.exe check .\examples\hello.syl
-.\sylva.exe build .\examples\hello.syl -o .\hello.exe
+.\sylva.exe check .\examples\tensor_demo.syl
+.\sylva.exe run .\examples\tensor_demo.syl
 .\sylva.exe run .\examples\language_tour.syl
 ```
 
-`run` 会生成可执行文件并运行它。Windows 下默认同时输出同名的 `.pdb` 调试符号。
+稳定用户仍可使用 [v0.1.1 Release](https://github.com/limingnanyue/sylva-language/releases/tag/v0.1.1)。
 
-## 快速上手
+## Tensor 快速上手
 
 ```sylva
-def inc(p: &mut i64) -> void:
-    *p += 1
+let x: Tensor[f32, (2, 3)] = [[1, 2, 3], [4, 5, 6]]
+let w: Tensor[f32, (3, 2)] = [[1, 0], [0, 1], [1, 1]]
+let bias: Tensor[f32, (2)] = [1, 2]
 
-def sum_to(limit: i64) -> i64:
-    let total = 0
-    for i in range(1, limit):
-        if i == 3:
-            continue
-        total += i
-    return total
+let hidden = relu(x @ w + bias)
+print(hidden)
+print(hidden.T)
+print(sum(hidden), mean(hidden))
 
-let count = 2
-inc(&mut count)
-
-let pointer = &mut count
-*pointer += 10
-inc(pointer)
-
-print(f"count={count}; sum={sum_to(count)}")
+let probabilities = softmax([[0.0, 0.0], [0.0, 1.0]])
+print(probabilities)
 ```
 
-上面的程序输出 `count=14; sum=88`。更多示例见 [`examples/`](examples/README.md)，完整语法与类型规则见[语言手册](docs/language.md)。
+打印采用稳定的可读格式：
+
+```text
+tensor<f32, (2, 2)>
+[[5, 6],
+ [11, 13]]
+```
+
+完整 Tensor 语法、dtype 规则、广播/矩阵乘规则和动态形状错误行为见[语言手册](docs/language.md)，测试版范围与里程碑见 [docs/v0.2-plan.md](docs/v0.2-plan.md)。
+
+## v0.1 基础能力（保留）
+
+- 缩进语法、`#`/`/* ... */` 注释、UTF-8/BOM 与 Unicode 标识符。
+- `i32`、`i64`、`u32`、`u64`、`f32`、`f64`、`bool`、`string`、`void`。
+- 函数、递归、`if/elif/else`、`while`、带步长的 `range`、`break`、`continue`。
+- `&T` / `&mut T`、解引用读写、函数引用参数、重借用与 NLL 风格借用检查。
+- 转义字符串、raw string、f-string、十进制/十六进制/八进制/二进制整数。
+- Windows 默认生成原生 `.exe` 与 `.pdb`；可选 C11 后端与 `--emit-c`（Tensor 仅支持默认 Rust 后端）。
 
 ## 从源码构建
 
-需要 Rust stable 工具链与 Cargo。Windows 是主要验证平台，Windows 构建默认静态链接 C 运行库，避免单独依赖 VC++ 可再发行组件。
+需要 Rust stable 与 Cargo：
 
 ```powershell
 ./scripts/build.ps1
@@ -71,52 +82,56 @@ print(f"count={count}; sum={sum_to(count)}")
 cargo build --release
 ```
 
-源码构建的编译器位于 `target/release/sylva.exe`。生成 Sylva 程序时，Windows 默认后端需要本机 `rustc` 以及同版本工具链自带的 `rust-lld.exe`；Linux 使用本机 `rustc`。正式 Windows 发布包已内置编译所需的最小工具链子集，因此终端用户不需要自行安装。
-
-可选命令与后端：
+本地质量门禁：
 
 ```powershell
-target\release\sylva.exe check examples\hello.syl
-target\release\sylva.exe build examples\hello.syl -o hello.exe
-target\release\sylva.exe run examples\hello.syl
-target\release\sylva.exe build examples\hello.syl --emit-c -o hello.c
-target\release\sylva.exe run examples\hello.syl --cc cl -o hello-c.exe
+cargo fmt --check
+cargo clippy --all-targets -- -D warnings
+cargo test
+cargo build --release
 ```
+
+Windows 发布包：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
+```
+
+脚本会打包编译器与最小 Rust 工具链子集，并在清空 Rust/Cargo/MSVC 环境变量的纯系统 `PATH` 下解压验证标量示例和 Tensor Demo。
 
 ## 平台支持
 
-- **Windows x64**：主要支持与发布目标，生成 `.exe` 和 PDB。
-- **Linux x64**：用于宿主编译器开发与 CI 验证；不提供独立 Linux 发布包。
-- **macOS / Wasm**：v0.1 不支持，也不在 v0.1 兼容性承诺内。
+- **Windows x64**：主要支持与发布目标，生成 `.exe` 与 `.pdb`。
+- **Linux x64**：源码构建与 CI 验证；不提供独立 Linux 二进制发布包。
+- **macOS / Wasm**：v0.2 测试版不支持。
 
-详见[编译目标](docs/targets.md)与 [Windows 说明](docs/windows.md)。
+详见 [docs/targets.md](docs/targets.md) 与 [docs/windows.md](docs/windows.md)。
 
-## v0.1 边界
+## v0.2 测试版边界
 
-v0.1 是基础语言原型里程碑，不是完整 PRD 的终点。当前尚未实现模块/导入系统、集合与索引、`struct`/`enum`/`match`、泛型、`own`、`unsafe`、FFI、异步、标准库模块、Tensor、GUI、HTTP、Wasm、LSP 与测试框架。当前 Rust 编译器是引导实现，中长期计划迁移到自举实现与 LLVM/MLIR 后端。
+- Tensor 仅支持 `f32` 与 `f64`；整数/布尔 Tensor、稀疏张量、复杂切片与视图别名尚未实现。
+- Tensor 运算仅支持默认 Rust CPU 后端；可选 C11 后端会返回明确诊断。
+- `.T` 仅支持二维 Tensor；`@` 支持 2D×2D、1D×2D、2D×1D，不支持 1D·1D 点积与高维批量矩阵乘。
+- 尚未实现 GPU/NPU、`backward` 自动微分、算子融合、MLIR/LLVM 内建后端、`randn`/设备参数、Wasm、GUI、HTTP、数据库、FFI、包管理与 LSP。
+- 编译器仍由 Rust 引导实现；中长期目标为 Sylva 自举与 LLVM/MLIR 后端。
 
-语言范围见[语言现状](docs/language.md)，后续计划见[路线图](ROADMAP.md)。
+完整限制见[更新日志](CHANGELOG.md)与[语言手册](docs/language.md)。
 
 ## 项目结构
 
-- `src/`：Rust 引导编译器、词法/语法分析、类型检查、借用检查与代码生成。
-- `examples/`：可直接运行的语言示例。
-- `docs/`：语言、标准库、平台、自举与发布说明。
+- `src/`：词法/解析、Tensor AST 与形状代数、类型/借用检查、Rust/C 代码生成、CPU Tensor 运行时。
+- `examples/`：`hello.syl`、`language_tour.syl`、`tensor_demo.syl`。
+- `bench/`：CPU Tensor 性能基线。
+- `tests/`：v0.1 标量 CLI 回归与 v0.2 Tensor CLI 测试。
+- `docs/`：语言手册、v0.2 计划、平台、标准库状态、自举与发布清单。
 - `scripts/`：构建与 Windows 发布包脚本。
-- `tests/`：端到端 CLI 与编译器回归测试。
-- `.github/`：CI 与 Issue/PR 模板。
 
 ## 贡献、安全与许可证
 
-请先阅读[贡献指南](CONTRIBUTING.md)、[行为准则](CODE_OF_CONDUCT.md)和[安全策略](SECURITY.md)。变更记录见[更新日志](CHANGELOG.md)。
+请先阅读[贡献指南](CONTRIBUTING.md)、[行为准则](CODE_OF_CONDUCT.md)与[安全策略](SECURITY.md)。变更记录见[更新日志](CHANGELOG.md)，方向见[路线图](ROADMAP.md)。
 
-Sylva 源码以 Apache License 2.0 发布，完整文本见 [`LICENSE`](LICENSE)。Windows 发布包内含未修改的 Rust 工具链子集，其许可证与声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 以及发布包内 `licenses/` 目录。
+Sylva 源码以 Apache License 2.0 发布，完整文本见 [`LICENSE`](LICENSE)。Windows 发布包含未修改的 Rust 工具链子集，其许可证与声明见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) 与包内 `licenses/`。
 
 - 仓库主页：<https://github.com/limingnanyue/sylva-language>
-- Issues：<https://github.com/limingnanyue/sylva-language/issues>
 - Releases：<https://github.com/limingnanyue/sylva-language/releases>
-- 更新记录：[CHANGELOG.md](CHANGELOG.md)
-- 路线图：[ROADMAP.md](ROADMAP.md)
-- 语言手册：[docs/language.md](docs/language.md)
-- 标准库状态：[docs/stdlib.md](docs/stdlib.md)
-- Windows 说明：[docs/windows.md](docs/windows.md)
+- Issues：<https://github.com/limingnanyue/sylva-language/issues>

@@ -6,6 +6,8 @@ mod literal;
 mod parser;
 mod rust_codegen;
 mod semantic;
+mod shape;
+mod tensor_runtime;
 
 use std::env;
 use std::fs;
@@ -449,7 +451,7 @@ fn unique_build_id() -> String {
 }
 fn print_usage() {
     println!(
-        "Sylva {version} — Read and write like Python, control like Rust, run like C++.\n\n用法：\n  sylva --version\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认使用随附或本机的 Rust 后端生成原生程序；指定 `--cc` 后使用可选 C11 后端。\nWindows x64 默认生成 .exe 和 PDB 调试符号；发布版无需单独安装 Rust 或 MSVC。\n支持：i32/i64/u32/u64/f32/f64/bool/string、引用与借用检查、函数、if/elif/else、while、range（含步长）、print、f-string 和 raw string。",
+        "Sylva {version} — Read and write like Python, control like Rust, run like C++.\n\n用法：\n  sylva --version\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认使用随附或本机的 Rust CPU 后端生成原生程序；指定 `--cc` 后使用可选 C11 标量后端。\nWindows x64 默认生成 .exe 和 PDB 调试符号；发布版无需单独安装 Rust 或 MSVC。\n支持：i32/i64/u32/u64/f32/f64/bool/string、引用与借用检查、函数、if/elif/else、while、range（含步长）、print、f-string、raw string，以及 Tensor[f32|f64, shape]、广播、@、.T、sum/mean/relu/silu/softmax。\nTensor CPU 运算仅支持默认 Rust 后端；C11 后端支持标量并会对 Tensor 返回明确诊断。",
         version = env!("CARGO_PKG_VERSION")
     );
 }

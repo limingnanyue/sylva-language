@@ -1,9 +1,15 @@
-use crate::ast::{AssignTarget, Expr, ExprKind, FStringPart, Function, Stmt, Type};
+use crate::ast::{
+    AssignTarget, DimSpec, Expr, ExprKind, FStringPart, Function, Stmt, TensorDtype, TensorShape,
+    Type,
+};
 use crate::literal::{
     float_literal_text, is_float_literal, is_integer_literal, signed_integer_literal,
 };
-use crate::semantic::{numeric_promotion, CheckedProgram};
+use crate::semantic::{is_tensor_builtin, numeric_promotion, CheckedProgram};
+use crate::shape;
+use crate::tensor_runtime::TENSOR_RUNTIME;
 use std::cell::Cell;
+use std::collections::HashMap;
 
 const WINDOWS_RUNTIME: &str = r####"#![no_std]
 #![no_main]
@@ -338,6 +344,8 @@ pub fn generate_rust(checked: &CheckedProgram) -> Result<String, String> {
         LINUX_RUNTIME
     });
     out.push('\n');
+    out.push_str(TENSOR_RUNTIME);
+    out.push('\n');
     for function in &checked.program.functions {
         emit_function(&mut out, function, checked)?;
         out.push('\n');
@@ -346,6 +354,7 @@ pub fn generate_rust(checked: &CheckedProgram) -> Result<String, String> {
         checked,
         return_type: None,
         temp_counter: Cell::new(0),
+        symbol_locals: HashMap::new(),
     };
     if cfg!(windows) {
         out.push_str("#[no_mangle]\npub extern \"system\" fn mainCRTStartup() -> ! {\n");
@@ -390,10 +399,60 @@ fn emit_function(
         0,
         &format!("fn {}({params}){ret} {{", function_name(&function.name)),
     );
+    for (index, param) in function.params.iter().enumerate() {
+        if let Type::Tensor { shape, .. } = &param_types[index] {
+            if let Some(pattern) = tensor_shape_pattern(shape) {
+                let label = format!("函数 `{}` 的参数 `{}`", function.name, param.name);
+                line(
+                    out,
+                    1,
+                    &format!(
+                        "sv_tensor_expect_shape(&{}, &{pattern}, {});",
+                        ident(param.binding),
+                        rust_string(&label)
+                    ),
+                );
+            }
+        }
+    }
+    let mut symbol_locals: HashMap<String, String> = HashMap::new();
+    for (index, param) in function.params.iter().enumerate() {
+        let Type::Tensor { shape, .. } = &param_types[index] else {
+            continue;
+        };
+        let TensorShape::Known(dims) = shape else {
+            continue;
+        };
+        for (axis, dim) in dims.iter().enumerate() {
+            let DimSpec::Symbol(name) = dim else {
+                continue;
+            };
+            let access = format!("{}.shape[{axis}]", ident(param.binding));
+            if let Some(existing) = symbol_locals.get(name) {
+                let message = format!(
+                    "函数 `{}` 的符号维度 `{name}` 在参数间不一致",
+                    function.name
+                );
+                line(
+                    out,
+                    1,
+                    &format!(
+                        "if {access} != {existing} {{ sv_tensor_fail({}); }}",
+                        rust_string(&message)
+                    ),
+                );
+            } else {
+                let local = format!("sv_symbol_dim_{}", symbol_locals.len());
+                line(out, 1, &format!("let {local} = {access};"));
+                symbol_locals.insert(name.clone(), local);
+            }
+        }
+    }
     let emitter = Emitter {
         checked,
         return_type: Some(return_type.clone()),
         temp_counter: Cell::new(0),
+        symbol_locals,
     };
     emitter.statements(out, &function.body, 1)?;
     if *return_type != Type::Void {
@@ -411,6 +470,7 @@ struct Emitter<'a> {
     checked: &'a CheckedProgram,
     return_type: Option<Type>,
     temp_counter: Cell<usize>,
+    symbol_locals: HashMap<String, String>,
 }
 
 impl Emitter<'_> {
@@ -450,21 +510,35 @@ impl Emitter<'_> {
                         rust_type(&declared)
                     ),
                 );
+                let binding_type = self.binding(*binding)?.ty.clone();
+                if let Type::Tensor { shape, .. } = &binding_type {
+                    if let Some(pattern) = tensor_shape_pattern(shape) {
+                        line(
+                            out,
+                            depth,
+                            &format!(
+                                "sv_tensor_expect_shape(&{}, &{pattern}, {});",
+                                ident(*binding),
+                                rust_string("变量形状标注")
+                            ),
+                        );
+                    }
+                    self.emit_tensor_symbol_checks(
+                        out,
+                        depth,
+                        shape,
+                        &ident(*binding),
+                        "变量形状标注",
+                    );
+                }
             }
             Stmt::Assign {
                 target, op, value, ..
             } => {
-                let operator = if op == "//=" { "/=" } else { op.as_str() };
-                match target {
+                let (place, target_type) = match target {
                     AssignTarget::Name { binding, .. } => {
                         let info = self.binding(*binding)?;
-                        let rhs = self.expr(value)?;
-                        let rhs = self.coerce(rhs, value.ty.as_ref(), &info.ty)?;
-                        line(
-                            out,
-                            depth,
-                            &format!("{} {operator} {rhs};", ident(*binding)),
-                        );
+                        (ident(*binding), info.ty.clone())
                     }
                     AssignTarget::Deref(inner) => {
                         let Some(ref_id) = inner.binding else {
@@ -477,14 +551,35 @@ impl Emitter<'_> {
                         else {
                             return Err("内部错误：解引用目标不是引用类型".into());
                         };
-                        let rhs = self.expr(value)?;
-                        let rhs = self.coerce(rhs, value.ty.as_ref(), target_ty)?;
-                        line(
-                            out,
-                            depth,
-                            &format!("(*{}) {operator} {rhs};", ident(ref_id)),
-                        );
+                        (format!("(*{})", ident(ref_id)), target_ty.as_ref().clone())
                     }
+                };
+                if target_type.is_tensor() {
+                    let rhs = if op == "=" {
+                        let text = self.expr(value)?;
+                        self.coerce(text, value.ty.as_ref(), &target_type)?
+                    } else {
+                        self.tensor_compound_expression(&place, &target_type, op, value)?
+                    };
+                    line(out, depth, &format!("{place} = {rhs};"));
+                    if let Type::Tensor { shape, .. } = &target_type {
+                        if let Some(pattern) = tensor_shape_pattern(shape) {
+                            line(
+                                out,
+                                depth,
+                                &format!(
+                                    "sv_tensor_expect_shape(&{place}, &{pattern}, {});",
+                                    rust_string("赋值结果")
+                                ),
+                            );
+                        }
+                        self.emit_tensor_symbol_checks(out, depth, shape, &place, "赋值结果");
+                    }
+                } else {
+                    let operator = if op == "//=" { "/=" } else { op.as_str() };
+                    let rhs = self.expr(value)?;
+                    let rhs = self.coerce(rhs, value.ty.as_ref(), &target_type)?;
+                    line(out, depth, &format!("{place} {operator} {rhs};"));
                 }
             }
             Stmt::Expr(expression) => {
@@ -498,7 +593,32 @@ impl Emitter<'_> {
                         .as_ref()
                         .ok_or_else(|| "内部错误：return 缺少函数返回类型".to_string())?;
                     let text = self.coerce(text, value.ty.as_ref(), target)?;
-                    line(out, depth, &format!("return {text};"));
+                    if let Type::Tensor { shape, .. } = target {
+                        if let Some(pattern) = tensor_shape_pattern(shape) {
+                            let temporary = self.fresh_temp();
+                            line(out, depth, &format!("let {temporary} = {text};"));
+                            line(
+                                out,
+                                depth,
+                                &format!(
+                                    "sv_tensor_expect_shape(&{temporary}, &{pattern}, {});",
+                                    rust_string("函数返回值")
+                                ),
+                            );
+                            self.emit_tensor_symbol_checks(
+                                out,
+                                depth,
+                                shape,
+                                &temporary,
+                                "函数返回值",
+                            );
+                            line(out, depth, &format!("return {temporary};"));
+                        } else {
+                            line(out, depth, &format!("return {text};"));
+                        }
+                    } else {
+                        line(out, depth, &format!("return {text};"));
+                    }
                 } else {
                     line(out, depth, "return;");
                 }
@@ -599,13 +719,32 @@ impl Emitter<'_> {
                     return Err("内部错误：变量引用缺少绑定".into());
                 };
                 let name = ident(binding);
-                if expression.ty == Some(Type::String) {
+                if matches!(
+                    expression.ty,
+                    Some(Type::String) | Some(Type::Tensor { .. })
+                ) {
                     Ok(format!("{name}.clone()"))
                 } else {
                     Ok(name)
                 }
             }
             ExprKind::Unary { op, value } => {
+                if value.ty.as_ref().is_some_and(Type::is_tensor) {
+                    let Type::Tensor { dtype, .. } = value.ty.as_ref().unwrap() else {
+                        unreachable!()
+                    };
+                    return match op.as_str() {
+                        "-" => {
+                            let operand = self.tensor_operand_ref(value)?;
+                            Ok(format!(
+                                "sv_tensor_neg_{}({operand})",
+                                tensor_dtype_suffix(dtype)
+                            ))
+                        }
+                        "+" => self.expr(value),
+                        other => Err(format!("内部错误：Tensor 不支持一元运算符 `{other}`")),
+                    };
+                }
                 let text = self.expr(value)?;
                 match op.as_str() {
                     "not" => Ok(format!("(!{text})")),
@@ -615,13 +754,15 @@ impl Emitter<'_> {
                 }
             }
             ExprKind::Binary { left, op, right } => {
-                let left_text = self.expr(left)?;
-                let right_text = self.expr(right)?;
                 if matches!(op.as_str(), "and" | "or") {
+                    let left_text = self.expr(left)?;
+                    let right_text = self.expr(right)?;
                     let operator = if op == "and" { "&&" } else { "||" };
                     return Ok(format!("({left_text} {operator} {right_text})"));
                 }
                 if matches!(op.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">=") {
+                    let left_text = self.expr(left)?;
+                    let right_text = self.expr(right)?;
                     let left_ty = left
                         .ty
                         .as_ref()
@@ -640,8 +781,17 @@ impl Emitter<'_> {
                     return Ok(format!("({left_text} {op} {right_text})"));
                 }
                 if op == "@" {
-                    return Err("不支持矩阵运算符 `@`".into());
+                    let left_operand = self.tensor_operand_ref(left)?;
+                    let right_operand = self.tensor_operand_ref(right)?;
+                    return Ok(format!("sv_tensor_matmul({left_operand}, {right_operand})"));
                 }
+                if left.ty.as_ref().is_some_and(Type::is_tensor)
+                    || right.ty.as_ref().is_some_and(Type::is_tensor)
+                {
+                    return self.tensor_binary_expression(left, op, right);
+                }
+                let left_text = self.expr(left)?;
+                let right_text = self.expr(right)?;
                 let target = expression
                     .ty
                     .as_ref()
@@ -664,13 +814,21 @@ impl Emitter<'_> {
                     return Err("内部错误：解引用目标不是引用类型".into());
                 };
                 let text = format!("(*{})", ident(ref_id));
-                if **inner == Type::String {
+                if **inner == Type::String || inner.is_tensor() {
                     Ok(format!("{text}.clone()"))
                 } else {
                     Ok(text)
                 }
             }
+            ExprKind::TensorLiteral(_) => self.tensor_literal_expression(expression),
+            ExprKind::Transpose { value } => {
+                let operand = self.tensor_operand_ref(value)?;
+                Ok(format!("sv_tensor_transpose({operand})"))
+            }
             ExprKind::Call { name, args } if name == "print" => self.print_expr(args),
+            ExprKind::Call { name, args } if is_tensor_builtin(name) => {
+                self.tensor_builtin_expression(name, args, expression)
+            }
             ExprKind::Call { name, args } => {
                 let params = self
                     .checked
@@ -726,6 +884,271 @@ impl Emitter<'_> {
 
     fn ref_argument(&self, argument: &Expr, target: &Type) -> Result<String, String> {
         self.ref_expr(argument, target)
+    }
+
+    fn tensor_operand_ref(&self, expression: &Expr) -> Result<String, String> {
+        match &expression.kind {
+            ExprKind::Name(_) => {
+                let binding = expression
+                    .binding
+                    .ok_or_else(|| "内部错误：Tensor 变量缺少绑定".to_string())?;
+                Ok(format!("&{}", ident(binding)))
+            }
+            ExprKind::Deref { value } => {
+                let binding = value
+                    .binding
+                    .ok_or_else(|| "内部错误：Tensor 解引用缺少绑定".to_string())?;
+                Ok(format!("&(*{})", ident(binding)))
+            }
+            _ => {
+                let text = self.expr(expression)?;
+                Ok(format!("&{{{text}}}"))
+            }
+        }
+    }
+
+    fn emit_tensor_symbol_checks(
+        &self,
+        out: &mut String,
+        depth: usize,
+        shape: &TensorShape,
+        place: &str,
+        label: &str,
+    ) {
+        let TensorShape::Known(dims) = shape else {
+            return;
+        };
+        for (axis, dim) in dims.iter().enumerate() {
+            let DimSpec::Symbol(name) = dim else {
+                continue;
+            };
+            let Some(local) = self.symbol_locals.get(name) else {
+                continue;
+            };
+            let message = format!("{label}的符号维度 `{name}` 与函数参数约束不一致");
+            line(
+                out,
+                depth,
+                &format!(
+                    "if ({place}).shape[{axis}] != {local} {{ sv_tensor_fail({}); }}",
+                    rust_string(&message)
+                ),
+            );
+        }
+    }
+
+    fn flatten_tensor_literal(
+        &self,
+        expression: &Expr,
+        output: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if let ExprKind::TensorLiteral(items) = &expression.kind {
+            for item in items {
+                self.flatten_tensor_literal(item, output)?;
+            }
+            return Ok(());
+        }
+        output.push(self.expr(expression)?);
+        Ok(())
+    }
+
+    fn tensor_literal_expression(&self, expression: &Expr) -> Result<String, String> {
+        let Some(Type::Tensor { dtype, shape }) = &expression.ty else {
+            return Err("内部错误：Tensor 字面量缺少类型".into());
+        };
+        let Some(dims) = shape::static_dim_values(shape) else {
+            return Err("内部错误：Tensor 字面量缺少静态形状".into());
+        };
+        let mut values = Vec::new();
+        self.flatten_tensor_literal(expression, &mut values)?;
+        let shape_text = dims
+            .iter()
+            .map(|dim| format!("{dim}usize"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let suffix = tensor_dtype_suffix(dtype);
+        Ok(format!(
+            "sv_tensor_from_data_{suffix}(alloc::vec![{shape_text}], alloc::vec![{}])",
+            values.join(", ")
+        ))
+    }
+
+    fn dim_vec_expression(&self, args: &[Expr]) -> Result<String, String> {
+        let mut dims = Vec::with_capacity(args.len());
+        for arg in args {
+            let text = self.expr(arg)?;
+            let text = self.coerce(text, arg.ty.as_ref(), &Type::I64)?;
+            dims.push(format!("sv_dim({text})"));
+        }
+        Ok(format!("alloc::vec![{}]", dims.join(", ")))
+    }
+
+    fn tensor_builtin_expression(
+        &self,
+        name: &str,
+        args: &[Expr],
+        result: &Expr,
+    ) -> Result<String, String> {
+        let (dtype, suffix) = match name {
+            "sum" | "mean" => match result.ty.as_ref() {
+                Some(Type::F32) => (TensorDtype::F32, "f32"),
+                Some(Type::F64) => (TensorDtype::F64, "f64"),
+                other => {
+                    return Err(format!(
+                        "内部错误：Tensor 归约结果类型为 {other:?}，不是 f32/f64"
+                    ))
+                }
+            },
+            _ => match result.ty.as_ref() {
+                Some(Type::Tensor { dtype, .. }) => (dtype.clone(), tensor_dtype_suffix(dtype)),
+                other => {
+                    return Err(format!(
+                        "内部错误：Tensor 内建 `{name}` 的结果类型为 {other:?}"
+                    ))
+                }
+            },
+        };
+        match name {
+            "zeros" => Ok(format!(
+                "sv_tensor_zeros_{suffix}({})",
+                self.dim_vec_expression(args)?
+            )),
+            "ones" => Ok(format!(
+                "sv_tensor_ones_{suffix}({})",
+                self.dim_vec_expression(args)?
+            )),
+            "full" => {
+                let (dims, fill) = args.split_at(args.len() - 1);
+                let scalar_type = scalar_type_for_dtype(&dtype);
+                let fill_text = self.expr(&fill[0])?;
+                let fill_text = self.coerce(fill_text, fill[0].ty.as_ref(), &scalar_type)?;
+                Ok(format!(
+                    "sv_tensor_full_{suffix}({}, {fill_text})",
+                    self.dim_vec_expression(dims)?
+                ))
+            }
+            "reshape" => {
+                let source = self.tensor_operand_ref(&args[0])?;
+                let dims = self.dim_vec_expression(&args[1..])?;
+                Ok(format!("sv_tensor_reshape({source}, {dims})"))
+            }
+            "sum" | "mean" | "relu" | "silu" | "softmax" => {
+                let argument = self.tensor_operand_ref(&args[0])?;
+                Ok(format!("sv_tensor_{name}_{suffix}({argument})"))
+            }
+            _ => Err(format!("内部错误：未知 Tensor 内建 `{name}`")),
+        }
+    }
+
+    fn tensor_compound_expression(
+        &self,
+        place: &str,
+        target: &Type,
+        op: &str,
+        value: &Expr,
+    ) -> Result<String, String> {
+        let Type::Tensor { dtype, .. } = target else {
+            return Err("内部错误：Tensor 复合赋值目标类型错误".into());
+        };
+        let suffix = tensor_dtype_suffix(dtype);
+        let operation = match op {
+            "+=" => "add",
+            "-=" => "sub",
+            "*=" => "mul",
+            "/=" => "div",
+            other => return Err(format!("内部错误：不支持的 Tensor 复合赋值 `{other}`")),
+        };
+        if value.ty.as_ref().is_some_and(|ty| ty.is_tensor()) {
+            let rhs = self.tensor_operand_ref(value)?;
+            Ok(format!("sv_tensor_{operation}_{suffix}(&{place}, {rhs})"))
+        } else {
+            let scalar_type = scalar_type_for_dtype(dtype);
+            let scalar = self.expr(value)?;
+            let scalar = self.coerce(scalar, value.ty.as_ref(), &scalar_type)?;
+            Ok(format!(
+                "sv_tensor_{operation}_scalar_{suffix}(&{place}, {scalar})"
+            ))
+        }
+    }
+
+    fn tensor_binary_expression(
+        &self,
+        left: &Expr,
+        op: &str,
+        right: &Expr,
+    ) -> Result<String, String> {
+        let left_type = left
+            .ty
+            .as_ref()
+            .ok_or_else(|| "内部错误：Tensor 二元运算左值缺少类型".to_string())?;
+        let right_type = right
+            .ty
+            .as_ref()
+            .ok_or_else(|| "内部错误：Tensor 二元运算右值缺少类型".to_string())?;
+        match (left_type, right_type) {
+            (
+                Type::Tensor {
+                    dtype: left_dtype, ..
+                },
+                Type::Tensor {
+                    dtype: right_dtype, ..
+                },
+            ) => {
+                if left_dtype != right_dtype {
+                    return Err("内部错误：Tensor 二元运算两侧 dtype 不一致".into());
+                }
+                let operation = match op {
+                    "+" => "add",
+                    "-" => "sub",
+                    "*" => "mul",
+                    "/" => "div",
+                    other => return Err(format!("内部错误：Tensor 不支持运算符 `{other}`")),
+                };
+                let left_operand = self.tensor_operand_ref(left)?;
+                let right_operand = self.tensor_operand_ref(right)?;
+                Ok(format!(
+                    "sv_tensor_{operation}_{}({left_operand}, {right_operand})",
+                    tensor_dtype_suffix(left_dtype)
+                ))
+            }
+            (Type::Tensor { dtype, .. }, scalar) if scalar.is_numeric() => {
+                let scalar_type = scalar_type_for_dtype(dtype);
+                let scalar_text = self.expr(right)?;
+                let scalar_text = self.coerce(scalar_text, right.ty.as_ref(), &scalar_type)?;
+                let operation = match op {
+                    "+" => "add_scalar",
+                    "-" => "sub_scalar",
+                    "*" => "mul_scalar",
+                    "/" => "div_scalar",
+                    other => return Err(format!("内部错误：Tensor 不支持运算符 `{other}`")),
+                };
+                let tensor = self.tensor_operand_ref(left)?;
+                Ok(format!(
+                    "sv_tensor_{operation}_{}({tensor}, {scalar_text})",
+                    tensor_dtype_suffix(dtype)
+                ))
+            }
+            (scalar, Type::Tensor { dtype, .. }) if scalar.is_numeric() => {
+                let scalar_type = scalar_type_for_dtype(dtype);
+                let scalar_text = self.expr(left)?;
+                let scalar_text = self.coerce(scalar_text, left.ty.as_ref(), &scalar_type)?;
+                let operation = match op {
+                    "+" => "add_scalar",
+                    "-" => "rsub_scalar",
+                    "*" => "mul_scalar",
+                    "/" => "rdiv_scalar",
+                    other => return Err(format!("内部错误：Tensor 不支持运算符 `{other}`")),
+                };
+                let tensor = self.tensor_operand_ref(right)?;
+                Ok(format!(
+                    "sv_tensor_{operation}_{}({tensor}, {scalar_text})",
+                    tensor_dtype_suffix(dtype)
+                ))
+            }
+            _ => Err(format!(
+                "内部错误：不支持的 Tensor 二元运算 {left_type} `{op}` {right_type}"
+            )),
+        }
     }
 
     fn fresh_temp(&self) -> String {
@@ -801,6 +1224,21 @@ impl Emitter<'_> {
         };
         if source == target {
             return Ok(expression);
+        }
+        if let (
+            Type::Tensor {
+                dtype: source_dtype,
+                ..
+            },
+            Type::Tensor {
+                dtype: target_dtype,
+                ..
+            },
+        ) = (source, target)
+        {
+            if source_dtype == target_dtype {
+                return Ok(expression);
+            }
         }
         if source.is_numeric() && target.is_numeric() {
             return Ok(format!("({expression} as {})", rust_type(target)));
@@ -879,6 +1317,7 @@ fn rust_type(ty: &Type) -> String {
         Type::Bool => "bool".into(),
         Type::String => "String".into(),
         Type::Void => "()".into(),
+        Type::Tensor { .. } => "SvTensor".into(),
         Type::Ref { mutable, inner } => {
             if *mutable {
                 format!("&mut {}", rust_type(inner))
@@ -887,6 +1326,35 @@ fn rust_type(ty: &Type) -> String {
             }
         }
     }
+}
+
+fn tensor_dtype_suffix(dtype: &TensorDtype) -> &'static str {
+    match dtype {
+        TensorDtype::F32 => "f32",
+        TensorDtype::F64 => "f64",
+    }
+}
+
+fn scalar_type_for_dtype(dtype: &TensorDtype) -> Type {
+    match dtype {
+        TensorDtype::F32 => Type::F32,
+        TensorDtype::F64 => Type::F64,
+    }
+}
+
+fn tensor_shape_pattern(shape: &TensorShape) -> Option<String> {
+    let TensorShape::Known(dims) = shape else {
+        return None;
+    };
+    let pattern = dims
+        .iter()
+        .map(|dim| match dim {
+            DimSpec::Static(value) => format!("{value}usize"),
+            DimSpec::Symbol(_) | DimSpec::Dynamic => "usize::MAX".to_string(),
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(format!("[{pattern}]"))
 }
 
 fn ident(binding: usize) -> String {

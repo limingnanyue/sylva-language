@@ -1,0 +1,6 @@
+# v0.2 Tensor CPU baseline: 128 x 128 matrix multiply.
+# Each output element is 128.0 and the full sum is 128^3 = 2097152.
+let a: Tensor[f32, (128, 128)] = full(128, 128, 1.0)
+let b: Tensor[f32, (128, 128)] = full(128, 128, 1.0)
+let c = a @ b
+print(f"matmul_128x128_sum={sum(c)}")

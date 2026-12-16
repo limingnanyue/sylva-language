@@ -1,6 +1,27 @@
 # 更新日志
 
-本项目遵循语义化版本号。v0.1.0 是 Sylva 首个正式发布的语言原型版本，v0.1.1 为同日发布的问题修复版本。
+本项目遵循语义化版本号。v0.1.0 是 Sylva 首个正式发布的语言原型版本，v0.1.1 为同日发布的问题修复版本，v0.2.0-test.1 为 Tensor CPU 测试预发布版。
+
+## [0.2.0-test.1] - 2026-12-16
+
+### 新增
+
+- 原生 Tensor 类型 `Tensor[f32|f64, (…)]`：静态维度、符号维度、部分动态维度与完全动态 `Tensor[f32, *]`。
+- 规则嵌套数值列表张量字面量，支持一维到任意静态 rank；不规则/非数值/混合深度字面量在编译期诊断。
+- Tensor 创建与变形内建：`zeros`、`ones`、`full`、`reshape`，支持上下文 dtype 推断、静态元素数校验与动态运行期校验。
+- Tensor 逐元素 `+ - * /`、一元 `+/-`、Tensor-标量运算、`+= -= *= /=` 与 NumPy 风格右对齐广播；静态广播错误编译期诊断，动态广播运行期诊断。
+- `@` 矩阵乘（2D×2D、1D×2D、2D×1D）、二维 `.T` 转置、`sum`/`mean` 标量归约、`relu`/`silu`/`softmax` 激活，`softmax` 沿最后维并使用减最大值稳定实现。
+- `Tensor` 的 `print` 与 f-string Display 格式；Tensor 值语义、函数参数/返回值及 `&Tensor`/`&mut Tensor` 引用支持。
+- 符号形状函数：跨参数与返回值统一符号维度，调用时绑定实参形状并推导返回形状；动态实参在函数入口核验符号维度一致性。
+- 默认 Rust 后端的 CPU Tensor 运行时：Windows `no_std + alloc` 与 Linux `std` 共用 row-major `SvTensor` 实现，包含广播、矩阵乘、转置、reshape、归约、激活与稳定 `exp`，无第三方 crate。
+- C11 后端遇到 Tensor 时返回明确“仅支持默认 Rust 后端”诊断，不生成无效 C 代码。
+- `examples/tensor_demo.syl` 小型 MLP 前向 Demo、`bench/tensor_matmul.syl` 128×128 CPU 基线、9 项 Tensor CLI 端到端测试与 5 项形状代数单元测试。
+
+### 测试版限制
+
+- Tensor 仅支持 `f32`/`f64` 与默认 Rust CPU 后端；不支持整数/布尔 Tensor、GPU/NPU、自动微分、MLIR/LLVM、随机初始化、复杂切片/视图别名、一维点积与高维批量矩阵乘。
+- `.T` 仅支持二维；`@` 仅支持 2D×2D、1D×2D、2D×1D；C11 后端仅支持标量。
+- 这是 pre-release 测试版；稳定 v0.2 正式版仍需测试反馈与后续 CPU 优化。
 
 ## [0.1.1] - 2026-12-16
 

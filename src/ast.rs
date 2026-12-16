@@ -9,6 +9,72 @@ pub struct Span {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TensorDtype {
+    F32,
+    F64,
+}
+
+impl TensorDtype {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "f32" => Some(Self::F32),
+            "f64" => Some(Self::F64),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for TensorDtype {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::F32 => "f32",
+            Self::F64 => "f64",
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DimSpec {
+    Static(usize),
+    Symbol(String),
+    Dynamic,
+}
+
+impl fmt::Display for DimSpec {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Static(value) => write!(formatter, "{value}"),
+            Self::Symbol(name) => formatter.write_str(name),
+            Self::Dynamic => formatter.write_str("*"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TensorShape {
+    Known(Vec<DimSpec>),
+    DynamicAny,
+}
+
+impl fmt::Display for TensorShape {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DynamicAny => formatter.write_str("*"),
+            Self::Known(dims) => {
+                formatter.write_str("(")?;
+                for (index, dim) in dims.iter().enumerate() {
+                    if index > 0 {
+                        formatter.write_str(", ")?;
+                    }
+                    write!(formatter, "{dim}")?;
+                }
+                formatter.write_str(")")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Type {
     I32,
     I64,
@@ -19,7 +85,14 @@ pub enum Type {
     Bool,
     String,
     Void,
-    Ref { mutable: bool, inner: Box<Type> },
+    Ref {
+        mutable: bool,
+        inner: Box<Type>,
+    },
+    Tensor {
+        dtype: TensorDtype,
+        shape: TensorShape,
+    },
 }
 
 impl Type {
@@ -61,6 +134,10 @@ impl Type {
     pub fn contains_reference(&self) -> bool {
         matches!(self, Self::Ref { .. })
     }
+
+    pub fn is_tensor(&self) -> bool {
+        matches!(self, Self::Tensor { .. })
+    }
 }
 
 impl fmt::Display for Type {
@@ -82,6 +159,7 @@ impl fmt::Display for Type {
                     write!(formatter, "&{inner}")
                 }
             }
+            Self::Tensor { dtype, shape } => write!(formatter, "Tensor[{dtype}, {shape}]"),
         }
     }
 }
@@ -116,6 +194,7 @@ pub enum AssignTarget {
 }
 
 #[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
 pub enum Stmt {
     Let {
         name: String,
@@ -200,6 +279,10 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     Deref {
+        value: Box<Expr>,
+    },
+    TensorLiteral(Vec<Expr>),
+    Transpose {
         value: Box<Expr>,
     },
     Call {

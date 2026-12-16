@@ -204,11 +204,28 @@ if (-not $SkipSmokeTest) {
         if ($LASTEXITCODE -ne 0 -or $directOutput -notmatch 'count=14' -or $directOutput -notmatch 'sum_to\(14\)=88') {
             throw "独立生成的程序直接运行失败：$directOutput"
         }
+        $tensorSource = Join-Path $extracted 'examples\tensor_demo.syl'
+        $tensorCheck = (& $portableCompiler check $tensorSource 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $tensorCheck -notmatch '检查通过') {
+            throw "独立包 Tensor check 验证失败：$tensorCheck"
+        }
+        $tensorExe = Join-Path $smokeDir 'Tensor 演示.exe'
+        $tensorRun = (& $portableCompiler run $tensorSource -o $tensorExe 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $tensorRun -notmatch 'tensor<f32, \(2, 4\)>' -or $tensorRun -notmatch 'tensor<f32, \(2, 2\)>' -or $tensorRun -notmatch 'batch_sum=2') {
+            throw "独立包 Tensor run 验证失败：$tensorRun"
+        }
+        if (-not (Test-Path -LiteralPath $tensorExe -PathType Leaf)) { throw '独立包 Tensor Demo 未生成 .exe' }
+        $tensorPdb = [IO.Path]::ChangeExtension($tensorExe, '.pdb')
+        if (-not (Test-Path -LiteralPath $tensorPdb -PathType Leaf)) { throw '独立包 Tensor Demo 未生成 .pdb' }
+        $tensorDirect = (& $tensorExe 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $tensorDirect -notmatch 'batch_sum=2') {
+            throw "独立生成的 Tensor 程序直接运行失败：$tensorDirect"
+        }
         $unexpected = @(Get-ChildItem -LiteralPath $extracted -Recurse -File | Where-Object {
             $_.Name -eq 'Sylva_语言项目_PRD.docx' -or $_.FullName -match '\\\.git\\' -or $_.FullName -match '\\target\\'
         })
         if ($unexpected.Count -gt 0) { throw "发布包包含禁止内容：$($unexpected[0].FullName)" }
-        Write-Host "便携验证通过：纯 Windows PATH 环境下可 check/build/run，已生成 exe 与 PDB。"
+        Write-Host "便携验证通过：纯 Windows PATH 环境下标量与 Tensor Demo 均可 check/build/run，已生成 exe 与 PDB。"
     } finally {
         foreach ($name in $envNames) {
             if ($null -ne $savedEnv[$name]) {

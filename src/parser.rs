@@ -1,5 +1,6 @@
 use crate::ast::{
-    AssignTarget, Expr, ExprKind, FStringPart, Function, Param, Program, Span, Stmt, Type,
+    AssignTarget, DimSpec, Expr, ExprKind, FStringPart, Function, Param, Program, Span, Stmt,
+    TensorDtype, TensorShape, Type,
 };
 use crate::lexer::{lex, Token, TokenKind};
 
@@ -92,7 +93,77 @@ impl Parser {
             });
         }
         let (name, span) = self.take_name("类型名")?;
+        if name == "Tensor" {
+            return self.parse_tensor_type(span);
+        }
         Type::from_name(&name).ok_or_else(|| self.error_at(span, format!("未知类型 `{name}`")))
+    }
+
+    fn parse_tensor_type(&mut self, span: Span) -> Result<Type, String> {
+        self.expect_symbol("[")?;
+        let (dtype_name, dtype_span) = self.take_name("Tensor 元素类型")?;
+        let dtype = TensorDtype::from_name(&dtype_name).ok_or_else(|| {
+            self.error_at(
+                dtype_span,
+                format!("v0.2 测试版 Tensor 元素类型仅支持 f32 或 f64，收到 `{dtype_name}`"),
+            )
+        })?;
+        self.expect_symbol(",")?;
+        let shape = if self.consume_symbol("*") {
+            TensorShape::DynamicAny
+        } else {
+            self.expect_symbol("(")?;
+            let mut dims = Vec::new();
+            if !self.at_symbol(")") {
+                loop {
+                    if self.at_symbol(")") {
+                        break;
+                    }
+                    let token = self.advance();
+                    let dim = match token.kind {
+                        TokenKind::Number(text) => {
+                            let value = crate::literal::parse_integer_text(&text)
+                                .map_err(|message| self.error_at(token.span, message))?;
+                            let value = usize::try_from(value).map_err(|_| {
+                                self.error_at(
+                                    token.span,
+                                    format!("Tensor 静态维度超出可表示范围：{text}"),
+                                )
+                            })?;
+                            DimSpec::Static(value)
+                        }
+                        TokenKind::Name(name) => DimSpec::Symbol(name),
+                        TokenKind::Symbol(symbol) if symbol == "*" => DimSpec::Dynamic,
+                        other => {
+                            return Err(self.error_at(
+                                token.span,
+                                format!(
+                                    "Tensor 形状维度必须是整数、符号名或 `*`，实际得到 {other:?}"
+                                ),
+                            ))
+                        }
+                    };
+                    dims.push(dim);
+                    if self.consume_symbol(",") {
+                        if self.at_symbol(")") {
+                            break;
+                        }
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.expect_symbol(")")?;
+            if dims.is_empty() {
+                return Err(self.error_at(
+                    span,
+                    "Tensor 形状维度列表不能为空；完全动态形状请使用 `Tensor[dtype, *]`",
+                ));
+            }
+            TensorShape::Known(dims)
+        };
+        self.expect_symbol("]")?;
+        Ok(Type::Tensor { dtype, shape })
     }
 
     fn parse_block(&mut self) -> Result<Vec<Stmt>, String> {
@@ -284,6 +355,24 @@ impl Parser {
 
     fn parse_expression(&mut self, min_precedence: u8) -> Result<Expr, String> {
         let mut left = self.parse_prefix()?;
+        loop {
+            if !self.at_symbol(".") {
+                break;
+            }
+            let dot_span = self.current().span;
+            if matches!(self.peek_kind(1), Some(TokenKind::Name(name)) if name == "T") {
+                self.advance();
+                self.advance();
+                left = Expr::new(
+                    ExprKind::Transpose {
+                        value: Box::new(left),
+                    },
+                    dot_span,
+                );
+            } else {
+                return Err(self.error("v0.2 仅支持 `.T` 后缀转置"));
+            }
+        }
         while let Some((op, precedence)) = self.current_binary_op() {
             if precedence < min_precedence {
                 break;
@@ -383,8 +472,26 @@ impl Parser {
                 self.expect_symbol(")")?;
                 Ok(expression)
             }
+            TokenKind::Symbol(symbol) if symbol == "[" => self.parse_tensor_literal(span),
             other => Err(self.error_at(token.span, format!("这里需要表达式，实际得到 {other:?}"))),
         }
+    }
+
+    fn parse_tensor_literal(&mut self, span: Span) -> Result<Expr, String> {
+        let mut items = Vec::new();
+        if !self.at_symbol("]") {
+            loop {
+                items.push(self.parse_expression(0)?);
+                if !self.consume_symbol(",") {
+                    break;
+                }
+                if self.at_symbol("]") {
+                    break;
+                }
+            }
+        }
+        self.expect_symbol("]")?;
+        Ok(Expr::new(ExprKind::TensorLiteral(items), span))
     }
 
     fn parse_fstring(&self, source: String, span: Span) -> Result<Expr, String> {
@@ -637,8 +744,14 @@ fn shift_span(span: &mut Span, base_line: usize, base_column: usize) {
 fn shift_expr_spans(expr: &mut Expr, base_line: usize, base_column: usize) {
     shift_span(&mut expr.span, base_line, base_column);
     match &mut expr.kind {
-        ExprKind::Unary { value, .. } | ExprKind::Ref { value, .. } | ExprKind::Deref { value } => {
-            shift_expr_spans(value, base_line, base_column)
+        ExprKind::Unary { value, .. }
+        | ExprKind::Ref { value, .. }
+        | ExprKind::Deref { value }
+        | ExprKind::Transpose { value } => shift_expr_spans(value, base_line, base_column),
+        ExprKind::TensorLiteral(items) => {
+            for item in items {
+                shift_expr_spans(item, base_line, base_column);
+            }
         }
         ExprKind::Binary { left, right, .. } => {
             shift_expr_spans(left, base_line, base_column);

@@ -46,6 +46,12 @@ static SV_MAYBE_UNUSED char *sv_format(const char *format, ...) {
 "#;
 
 pub fn generate_c(checked: &CheckedProgram) -> Result<String, String> {
+    if program_contains_tensor(checked) {
+        return Err(
+            "Tensor CPU 运算在 v0.2 测试版仅支持默认 Rust 后端；可选 C11 后端暂不支持 Tensor"
+                .into(),
+        );
+    }
     let mut out = String::from(C_RUNTIME);
     for function in &checked.program.functions {
         out.push_str(&function_signature(function, checked));
@@ -362,6 +368,9 @@ fn emit_expr(expression: &Expr, checked: &CheckedProgram) -> Result<String, Stri
                 .ok_or_else(|| "内部错误：解引用缺少绑定".to_string())?;
             Ok(format!("(*{})", c_ident(binding)))
         }
+        ExprKind::TensorLiteral(_) | ExprKind::Transpose { .. } => {
+            Err("内部错误：C 后端不支持 Tensor".into())
+        }
         ExprKind::Call { name, args } if name == "print" => emit_print(args, checked),
         ExprKind::Call { name, args } => {
             let params = checked
@@ -536,6 +545,7 @@ fn format_piece(
         }
         Type::Void => Err("内部错误：不能格式化 void".into()),
         Type::Ref { .. } => Err("内部错误：不能格式化引用".into()),
+        Type::Tensor { .. } => Err("内部错误：C 后端不支持格式化 Tensor".into()),
     }
 }
 
@@ -593,6 +603,7 @@ fn c_type(ty: &Type) -> String {
         Type::Bool => "bool".into(),
         Type::String => "const char *".into(),
         Type::Void => "void".into(),
+        Type::Tensor { .. } => "SV_TENSOR_UNSUPPORTED".into(),
         Type::Ref { mutable, inner } => {
             if *mutable {
                 format!("{} *", c_type(inner))
@@ -635,6 +646,99 @@ fn c_string(value: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn type_contains_tensor(ty: &Type) -> bool {
+    match ty {
+        Type::Tensor { .. } => true,
+        Type::Ref { inner, .. } => type_contains_tensor(inner),
+        _ => false,
+    }
+}
+
+fn program_contains_tensor(checked: &CheckedProgram) -> bool {
+    checked.function_types.values().any(|(params, ret)| {
+        params
+            .iter()
+            .chain(std::iter::once(ret))
+            .any(type_contains_tensor)
+    }) || checked
+        .bindings
+        .values()
+        .any(|binding| type_contains_tensor(&binding.ty))
+        || checked
+            .program
+            .functions
+            .iter()
+            .any(|function| function.body.iter().any(stmt_contains_tensor))
+        || checked.program.statements.iter().any(stmt_contains_tensor)
+}
+
+fn stmt_contains_tensor(statement: &Stmt) -> bool {
+    match statement {
+        Stmt::Let { value, .. } => expr_contains_tensor(value),
+        Stmt::Assign { target, value, .. } => {
+            let target_tensor = match target {
+                AssignTarget::Name { .. } => false,
+                AssignTarget::Deref(inner) => expr_contains_tensor(inner),
+            };
+            target_tensor || expr_contains_tensor(value)
+        }
+        Stmt::Expr(expression) => expr_contains_tensor(expression),
+        Stmt::Return(value, _) => value.as_ref().is_some_and(expr_contains_tensor),
+        Stmt::If {
+            branches,
+            otherwise,
+        } => {
+            branches.iter().any(|(condition, body)| {
+                expr_contains_tensor(condition) || body.iter().any(stmt_contains_tensor)
+            }) || otherwise
+                .as_ref()
+                .is_some_and(|body| body.iter().any(stmt_contains_tensor))
+        }
+        Stmt::While { condition, body } => {
+            expr_contains_tensor(condition) || body.iter().any(stmt_contains_tensor)
+        }
+        Stmt::ForRange {
+            start,
+            end,
+            step,
+            body,
+            ..
+        } => {
+            expr_contains_tensor(start)
+                || expr_contains_tensor(end)
+                || step.as_ref().is_some_and(expr_contains_tensor)
+                || body.iter().any(stmt_contains_tensor)
+        }
+        Stmt::Break(_) | Stmt::Continue(_) => false,
+    }
+}
+
+fn expr_contains_tensor(expression: &Expr) -> bool {
+    if expression.ty.as_ref().is_some_and(type_contains_tensor) {
+        return true;
+    }
+    match &expression.kind {
+        ExprKind::Unary { value, .. }
+        | ExprKind::Ref { value, .. }
+        | ExprKind::Deref { value }
+        | ExprKind::Transpose { value } => expr_contains_tensor(value),
+        ExprKind::Binary { left, right, .. } => {
+            expr_contains_tensor(left) || expr_contains_tensor(right)
+        }
+        ExprKind::TensorLiteral(items) => items.iter().any(expr_contains_tensor),
+        ExprKind::Call { args, .. } => args.iter().any(expr_contains_tensor),
+        ExprKind::FString(parts) => parts.iter().any(|part| match part {
+            FStringPart::Text(_) => false,
+            FStringPart::Value(value) => expr_contains_tensor(value),
+        }),
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::Name(_) => false,
+    }
 }
 
 fn line(out: &mut String, depth: usize, text: &str) {

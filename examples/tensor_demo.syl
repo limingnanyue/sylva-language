@@ -1,0 +1,15 @@
+def mlp(x: Tensor[f32, (B, I)], w1: Tensor[f32, (I, H)], b1: Tensor[f32, (1, H)], w2: Tensor[f32, (H, O)], b2: Tensor[f32, (1, O)]) -> Tensor[f32, (B, O)]:
+    let hidden = silu(x @ w1 + b1)
+    print(hidden)
+    let logits = hidden @ w2 + b2
+    print(logits)
+    return softmax(logits)
+
+let x: Tensor[f32, (2, 3)] = [[0.5, -1.0, 2.0], [1.0, 0.0, -0.5]]
+let w1: Tensor[f32, (3, 4)] = [[0.5, -0.25, 0.75, 0.1], [0.2, 0.4, -0.3, 0.5], [-0.1, 0.3, 0.2, -0.4]]
+let b1: Tensor[f32, (1, 4)] = [[0.1, -0.1, 0.05, 0.2]]
+let w2: Tensor[f32, (4, 2)] = [[0.6, -0.5], [0.2, 0.7], [-0.4, 0.3], [0.8, 0.1]]
+let b2: Tensor[f32, (1, 2)] = [[0.05, -0.05]]
+let probabilities: Tensor[f32, (2, 2)] = mlp(x, w1, b1, w2, b2)
+print(probabilities)
+print(f"batch_sum={sum(probabilities)}")

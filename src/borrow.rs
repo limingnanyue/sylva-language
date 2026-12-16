@@ -283,8 +283,14 @@ fn collect_expr_uses(expression: &Expr, ref_ids: &HashSet<VarId>, uses: &mut Has
                 }
             }
         }
-        ExprKind::Unary { value, .. } | ExprKind::Ref { value, .. } | ExprKind::Deref { value } => {
-            collect_expr_uses(value, ref_ids, uses)
+        ExprKind::Unary { value, .. }
+        | ExprKind::Ref { value, .. }
+        | ExprKind::Deref { value }
+        | ExprKind::Transpose { value } => collect_expr_uses(value, ref_ids, uses),
+        ExprKind::TensorLiteral(items) => {
+            for item in items {
+                collect_expr_uses(item, ref_ids, uses);
+            }
         }
         ExprKind::Binary { left, right, .. } => {
             collect_expr_uses(left, ref_ids, uses);
@@ -588,6 +594,13 @@ impl<'a> BorrowChecker<'a> {
                 )
             }
             ExprKind::Unary { value, .. } => self.check_expr(value, active, temps),
+            ExprKind::Transpose { value } => self.check_expr(value, active, temps),
+            ExprKind::TensorLiteral(items) => {
+                for item in items {
+                    self.check_expr(item, active, temps)?;
+                }
+                Ok(())
+            }
             ExprKind::Binary { left, right, .. } => {
                 self.check_expr(left, active, temps)?;
                 self.check_expr(right, active, temps)
@@ -616,7 +629,9 @@ impl<'a> BorrowChecker<'a> {
                     expression.span,
                 )
             }
-            ExprKind::Call { name, args } if name == "print" => {
+            ExprKind::Call { name, args }
+                if name == "print" || crate::semantic::is_tensor_builtin(name) =>
+            {
                 for arg in args {
                     self.check_expr(arg, active, temps)?;
                 }
