@@ -2,9 +2,9 @@
 
 **Read and write like Python, control like Rust, run like C++.**
 
-Sylva 是一门 Windows 优先的静态编译语言。当前 `v0.2.0-test.3` 是 Tensor CPU 测试预发布版：在保持 v0.1 标量语言与独立 Windows 工具链的基础上，加入原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活。
+Sylva 是一门 Windows 优先的静态编译语言。当前 `v0.2.0-test.4` 是 Tensor CPU 测试预发布版：在保持 v0.1 标量语言与独立 Windows 工具链的基础上，加入原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活。
 
-## v0.2.0-test.3 新增能力
+## v0.2.0-test.4 更新亮点
 
 - 原生 Tensor 类型：`Tensor[f32, (2, 3)]`、`Tensor[f64, (M, N)]` 与完全动态形状 `Tensor[f32, *]`。
 - 嵌套数值列表张量字面量；`zeros`、`ones`、`full`、`reshape` 创建/变形内建。
@@ -12,19 +12,20 @@ Sylva 是一门 Windows 优先的静态编译语言。当前 `v0.2.0-test.3` 是
 - `@` 矩阵乘（二维矩阵及一维向量/二维矩阵组合）、`.T` 二维转置。
 - `sum`、`mean`、`relu`、`silu`、`softmax`（最后一维，减最大值稳定实现）。
 - 静态/动态形状分析：静态维度在 `check` 阶段报错，动态形状在运行时输出 `Sylva tensor runtime error` 并以状态码 1 退出。
-- 默认 Rust 后端 CPU 运行时：row-major 连续 `Vec<f32>` / `Vec<f64>`，Windows `no_std + alloc` 与 Linux `std` 双路径，不引入第三方 crate。
-- `examples/tensor_demo.syl` 完整 MLP 前向 Demo；`bench/tensor_matmul.syl` 提供 128×128 CPU 基线。
+- 默认 Rust 后端 CPU 运行时：row-major 连续 `Vec<f32>` / `Vec<f64>`；Tensor 数据缓冲与形状元数据通过不可变 `Rc` 共享，赋值、传参、返回与 `reshape` 仅增加引用计数，写入运算生成新缓冲以保持值语义。
+- 常见“矩阵 + 行偏置 / 向量”连续循环广播使用无坐标推进快路径；Windows 发布包改用 `SmallestSize` 压缩，较上版缩小约 5 MB。
+- `examples/tensor_demo.syl` 完整 MLP 前向 Demo；`bench/tensor_matmul.syl`、`tensor_copy.syl`、`tensor_alias_dispatch.syl` 与 `tensor_broadcast.syl` 提供可复现 CPU 基线。
 - 原有 v0.1 标量语言、区域借用检查、raw string、f-string、`.exe` + `.pdb` 与可选 C11 后端全部保留；C11 后端遇到 Tensor 时返回明确的不支持诊断。
 
 v0.1.1 仍是当前稳定基线；v0.2 测试版用于验证 Tensor 语义与 CPU 运行时，稳定正式版将在收集测试反馈并完成进一步稳定性与性能验证后发布。
 
 ## 下载与使用（Windows x64）
 
-Windows x64 用户请前往 [v0.2.0-test.3 预发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0-test.3) 下载：
+Windows x64 用户请前往 [v0.2.0-test.4 预发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0-test.4) 下载：
 
-- `sylva-0.2.0-test.3-windows-x64.zip`：独立可用的编译器、Tensor CPU 运行时与内置编译工具链。
-- `sylva-0.2.0-test.3-windows-x64.zip.sha256`：压缩包 SHA-256。
-- `sylva-0.2.0-test.3-source.zip` / `.tar.gz`：测试版源码归档与校验文件。
+- `sylva-0.2.0-test.4-windows-x64.zip`：独立可用的编译器、Tensor CPU 运行时与内置编译工具链。
+- `sylva-0.2.0-test.4-windows-x64.zip.sha256`：压缩包 SHA-256。
+- `sylva-0.2.0-test.4-source.zip` / `.tar.gz`：测试版源码归档与校验文件。
 
 解压后无需安装 Rust、Cargo、Visual Studio 或 Windows SDK：
 
@@ -94,7 +95,7 @@ cargo build --release
 Windows 发布包：
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
+pwsh -NoProfile -File .\scripts\package-windows.ps1
 ```
 
 脚本会打包编译器与最小 Rust 工具链子集，并在清空 Rust/Cargo/MSVC 环境变量的纯系统 `PATH` 下解压验证标量示例和 Tensor Demo。

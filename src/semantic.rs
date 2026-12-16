@@ -585,25 +585,6 @@ impl Checker {
         }
     }
 
-    fn reference_argument_compatible(&self, target: &Type, actual: &Type) -> bool {
-        match (target, actual) {
-            (
-                Type::Ref {
-                    mutable: target_mutable,
-                    inner: target_inner,
-                },
-                Type::Ref {
-                    mutable: actual_mutable,
-                    inner: actual_inner,
-                },
-            ) => {
-                (!*target_mutable || *actual_mutable)
-                    && self.tensor_ref_inner_compatible(target_inner, actual_inner)
-            }
-            _ => false,
-        }
-    }
-
     fn check_tensor_compound_operator(
         &mut self,
         op: &str,
@@ -857,7 +838,7 @@ impl Checker {
                     let mut shape_bindings = HashMap::new();
                     for (index, (param, arg)) in params.iter().zip(args.iter_mut()).enumerate() {
                         if param.is_reference() {
-                            self.check_ref_argument(arg, param, name, index)?;
+                            self.check_ref_argument(arg, param, name, index, &mut shape_bindings)?;
                         } else {
                             let actual = self.check_expr(arg, Some(param), false)?;
                             if let Type::Tensor {
@@ -1531,6 +1512,7 @@ impl Checker {
         param: &Type,
         function: &str,
         index: usize,
+        shape_bindings: &mut HashMap<String, DimSpec>,
     ) -> Result<(), String> {
         let Type::Ref {
             mutable: param_mutable,
@@ -1548,23 +1530,80 @@ impl Checker {
                 ),
             ));
         }
-        let actual = self.check_expr(argument, Some(param), true)?;
-        if !actual.is_reference() || !self.reference_argument_compatible(param, &actual) {
-            let action = if *param_mutable {
-                "可变引用 `&mut 变量`"
-            } else {
-                "共享引用 `&变量`"
-            };
+        let actual = self.check_expr(argument, None, true)?;
+        let Type::Ref {
+            mutable: actual_mutable,
+            inner: actual_inner,
+        } = &actual
+        else {
             return Err(error(
                 argument.span,
                 format!(
-                    "函数 `{function}` 的第 {} 个参数需要 {param}（{} 类型的{}），收到 {}",
-                    index + 1,
-                    param_inner,
-                    action,
-                    actual
+                    "函数 `{function}` 的第 {} 个参数需要 {param}，收到 {actual}",
+                    index + 1
                 ),
             ));
+        };
+        if *param_mutable && !*actual_mutable {
+            return Err(error(
+                argument.span,
+                format!(
+                    "函数 `{function}` 的第 {} 个参数需要可变引用 {param}，收到共享引用 {actual}",
+                    index + 1
+                ),
+            ));
+        }
+        match (param_inner.as_ref(), actual_inner.as_ref()) {
+            (
+                Type::Tensor {
+                    dtype: param_dtype,
+                    shape: param_shape,
+                    ..
+                },
+                Type::Tensor {
+                    dtype: actual_dtype,
+                    shape: actual_shape,
+                },
+            ) => {
+                if param_dtype != actual_dtype {
+                    return Err(error(
+                        argument.span,
+                        format!(
+                            "函数 `{function}` 的第 {} 个参数需要 {param}，但 Tensor 元素类型为 {actual_dtype}",
+                            index + 1
+                        ),
+                    ));
+                }
+                shape::bind_signature_shape(param_shape, actual_shape, shape_bindings).map_err(
+                    |err| {
+                        error(
+                            argument.span,
+                            format!(
+                                "函数 `{function}` 的第 {} 个参数 {param} 形状不匹配：{err}",
+                                index + 1
+                            ),
+                        )
+                    },
+                )?;
+            }
+            (expected, received) if expected != received => {
+                let action = if *param_mutable {
+                    "可变引用 `&mut 变量`"
+                } else {
+                    "共享引用 `&变量`"
+                };
+                return Err(error(
+                    argument.span,
+                    format!(
+                        "函数 `{function}` 的第 {} 个参数需要 {param}（{} 类型的{}），收到 {}",
+                        index + 1,
+                        param_inner,
+                        action,
+                        actual
+                    ),
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }

@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你愿意为 Sylva 做贡献。v0.2.0-test.3 是 Tensor CPU 测试预发布版，v0.1.1 是稳定基线；项目仍处于早期阶段，提交前请确认改动符合当前实现范围，并避免把未实现的语言特性描述成可用功能。
+感谢你愿意为 Sylva 做贡献。v0.2.0-test.4 是 Tensor CPU 测试预发布版，v0.1.1 是稳定基线；项目仍处于早期阶段，提交前请确认改动符合当前实现范围，并避免把未实现的语言特性描述成可用功能。
 
 ## 开发环境
 
@@ -11,7 +11,7 @@
 - 静态检查：`cargo clippy --all-targets -- -D warnings`。
 - 测试：`cargo test`。
 - 要验证生成的 Sylva 原生程序，Windows 上的默认后端需要可调用的 `rustc` 与 `rust-lld`（rustup stable 工具链自带；发布包则内置最小工具链）。
-- 在 Windows 上生成发布包并执行便携验证：`powershell -ExecutionPolicy Bypass -File scripts/package-windows.ps1`。
+- 在 Windows 上生成发布包并执行便携验证：`pwsh -NoProfile -File scripts/package-windows.ps1`。
 
 ## 代码规范
 

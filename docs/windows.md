@@ -1,10 +1,10 @@
 # Windows 使用与开发说明
 
-Windows x64 是 Sylva `v0.2.0-test.3` Tensor CPU 测试版的一等支持平台。GitHub Pre-release 提供解压即用的 `sylva-0.2.0-test.3-windows-x64.zip`；稳定用户可使用 `v0.1.1`。
+Windows x64 是 Sylva `v0.2.0-test.4` Tensor CPU 测试版的一等支持平台。GitHub Pre-release 提供解压即用的 `sylva-0.2.0-test.4-windows-x64.zip`；稳定用户可使用 `v0.1.1`。
 
 ## 终端用户：使用测试版发布包
 
-1. 下载并校验 `sylva-0.2.0-test.3-windows-x64.zip` 及其 `.sha256` 文件。
+1. 下载并校验 `sylva-0.2.0-test.4-windows-x64.zip` 及其 `.sha256` 文件。
 2. 解压到任意包含普通字符或 Unicode/空格路径的目录。
 3. 在该目录打开 PowerShell 或命令提示符：
 
@@ -28,8 +28,8 @@ Windows x64 是 Sylva `v0.2.0-test.3` Tensor CPU 测试版的一等支持平台�
 校验压缩包：
 
 ```powershell
-Get-FileHash .\sylva-0.2.0-test.3-windows-x64.zip -Algorithm SHA256
-Get-Content .\sylva-0.2.0-test.3-windows-x64.zip.sha256
+Get-FileHash .\sylva-0.2.0-test.4-windows-x64.zip -Algorithm SHA256
+Get-Content .\sylva-0.2.0-test.4-windows-x64.zip.sha256
 ```
 
 ## 从源码构建编译器
@@ -57,7 +57,7 @@ Windows 下 `.cargo/config.toml` 默认使用 `+crt-static` 静态链接 C 运�
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-powershell -ExecutionPolicy Bypass -File .\scripts\package-windows.ps1
+pwsh -NoProfile -File .\scripts\package-windows.ps1
 ```
 
 ## 可选 C11 后端与 Tensor 限制

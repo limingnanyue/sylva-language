@@ -1,0 +1,10 @@
+# v0.2 Tensor value-copy benchmark: snapshots share immutable backing storage.
+# Expected output: copy_sum=67108864
+let base: Tensor[f32, (1024, 1024)] = full(1024, 1024, 1.0)
+let mut total: f32 = 0.0
+let i: i64 = 0
+while i < 64:
+    let copy = base
+    total += sum(copy)
+    i += 1
+print(f"copy_sum={total}")

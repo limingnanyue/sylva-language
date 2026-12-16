@@ -118,6 +118,8 @@ let cube: Tensor[f32, (2, 2, 2)] = [[[1, 2], [3, 4]], [[5, 6], [7, 8]]]
 print(cube)
 let empty: Tensor[f32, (2, 0)] = [[], []]
 print(empty)
+let empty_row: Tensor[f32, (1, 0)] = [[]]
+print(empty + empty_row)
 "#;
     let output = run_program(&project, program);
     assert!(output.contains("tensor<f32, (2, 3)>\n[[1, 2, 3],\n [4, 5, 6]]"));
@@ -126,7 +128,7 @@ print(empty)
     assert!(output.contains("tensor<f32, (2, 2)>\n[[1, 1],\n [1, 1]]"));
     assert!(output.contains("tensor<f32, (3, 2)>\n[[1, 2],\n [3, 4],\n [5, 6]]"));
     assert!(output.contains("tensor<f32, (2, 2, 2)>"));
-    assert!(output.contains("tensor<f32, (2, 0)>\n[[],\n []]"));
+    assert_eq!(output.matches("tensor<f32, (2, 0)>\n[[],\n []]").count(), 2);
 }
 
 #[test]
@@ -155,6 +157,8 @@ print(dividend / divisor)
 let scalar: f32 = 3.5
 print(broadcast + scalar)
 print(scalar * broadcast)
+print(row + broadcast)
+print(column + broadcast)
 let left3: Tensor[f32, (2, 1, 2)] = [[[1, 2]], [[3, 4]]]
 let right3: Tensor[f32, (1, 3, 1)] = [[[10], [20], [30]]]
 print(left3 + right3)
@@ -168,6 +172,8 @@ print(left3 + right3)
     assert!(output.contains("tensor<f32, (2)>\n[4, 4]"));
     assert!(output.contains("tensor<f32, (2, 3)>\n[[14.5, 24.5, 34.5],\n [15.5, 25.5, 35.5]]"));
     assert!(output.contains("tensor<f32, (2, 3)>\n[[38.5, 73.5, 108.5],\n [42, 77, 112]]"));
+    assert!(output.contains("tensor<f32, (2, 3)>\n[[21, 41, 61],\n [22, 42, 62]]"));
+    assert!(output.contains("tensor<f32, (2, 3)>\n[[12, 22, 32],\n [14, 24, 34]]"));
     assert!(output.contains(
         "tensor<f32, (2, 3, 2)>\n[[[11, 12],\n  [21, 22],\n  [31, 32]],\n [[13, 14],\n  [23, 24],\n  [33, 34]]]"
     ));
@@ -296,6 +302,80 @@ print(a)
         "def only_two(t: &Tensor[f32, (2)]) -> void:\n    print(*t)\nlet d: Tensor[f32, *] = [1]\nonly_two(&d)\n",
         "参数 `t` 的 Tensor 形状不匹配",
     );
+}
+
+#[test]
+fn tensor_shared_buffers_preserve_value_semantics() {
+    let project = TempProject::new();
+    let program = r#"
+def passthrough(t: Tensor[f32, (2, 3)]) -> Tensor[f32, (2, 3)]:
+    return t
+
+let base: Tensor[f32, (2, 3)] = [[1, 2, 3], [4, 5, 6]]
+let alias = base
+alias += 10.0
+let through = passthrough(alias)
+through *= 2.0
+let reshaped = reshape(base, 3, 2)
+reshaped -= 1.0
+print(base)
+print(alias)
+print(through)
+print(reshaped)
+"#;
+    let output = run_program(&project, program);
+    assert!(output.contains("tensor<f32, (2, 3)>\n[[1, 2, 3],\n [4, 5, 6]]"));
+    assert!(output.contains("tensor<f32, (2, 3)>\n[[11, 12, 13],\n [14, 15, 16]]"));
+    assert!(output.contains("tensor<f32, (2, 3)>\n[[22, 24, 26],\n [28, 30, 32]]"));
+    assert!(output.contains("tensor<f32, (3, 2)>\n[[0, 1],\n [2, 3],\n [4, 5]]"));
+}
+
+#[test]
+fn tensor_reference_calls_bind_shapes_independently_per_function() {
+    let project = TempProject::new();
+    let valid = r#"
+def copy_ref(value: &Tensor[f32, (M)]) -> Tensor[f32, (M)]:
+    return *value
+
+def call_with_unrelated_symbol(unrelated: Tensor[f32, (M)], value: Tensor[f32, (2)]) -> Tensor[f32, (2)]:
+    return copy_ref(&value)
+
+let a: Tensor[f32, (3)] = [1, 2, 3]
+let b: Tensor[f32, (2)] = [7, 8]
+print(call_with_unrelated_symbol(a, b))
+"#;
+    let output = run_program(&project, valid);
+    assert!(output.contains("tensor<f32, (2)>\n[7, 8]"));
+
+    let mismatched_reference_args = r#"
+def add_refs(a: &Tensor[f32, (N)], b: &Tensor[f32, (N)]) -> Tensor[f32, (N)]:
+    return *a + *b
+
+let x: Tensor[f32, (2)] = [1, 2]
+let y: Tensor[f32, (3)] = [3, 4, 5]
+print(add_refs(&x, &y))
+"#;
+    let source = project.source(mismatched_reference_args);
+    let output = sylva(&["check", source.to_str().expect("temporary path is UTF-8")]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("形状不匹配"),
+        "{}",
+        stderr(&output)
+    );
+
+    let wrong_return_shape = r#"
+def add_refs(a: &Tensor[f32, (N)], b: &Tensor[f32, (N)]) -> Tensor[f32, (N)]:
+    return *a + *b
+
+let x: Tensor[f32, (2)] = [1, 2]
+let y: Tensor[f32, (2)] = [3, 4]
+let z: Tensor[f32, (3)] = add_refs(&x, &y)
+"#;
+    let source = project.source(wrong_return_shape);
+    let output = sylva(&["check", source.to_str().expect("temporary path is UTF-8")]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("形状"), "{}", stderr(&output));
 }
 
 #[test]

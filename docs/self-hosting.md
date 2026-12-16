@@ -1,12 +1,12 @@
 # 引导与自举路线
 
-## v0.2.0-test.3 引导阶段
+## v0.2.0-test.4 引导阶段
 
 编译器本身由 Rust 编写。经过词法分析、缩进解析、Tensor 类型/形状分析与静态类型检查、活跃性借用检查后，默认代码生成器将 Sylva 程序转换为单个 Rust 源文件，再调用固定的 `rustc` 静态编译成原生程序。
 
 - **Windows x64**：生成的程序使用 `#![no_std]` + `alloc`，入口为 `mainCRTStartup`，通过 `raw-dylib` 只调用 `kernel32.dll` 的少量 Win32 API；链接由 `rust-lld.exe` 完成并输出 PDB。发布包内置最小工具链子集，因此终端用户无需安装 Rust 或 MSVC。
 - **Linux x64**：生成的程序使用宿主 `std` 与 `rustc` 编译，用于 CI 验证语言语义、CPU Tensor 与代码生成。
-- **Tensor CPU 运行时**：`SvTensor` 使用 row-major 连续 `Vec<f32>` / `Vec<f64>` 与动态 shape 元数据；广播、矩阵乘、转置、reshape、归约、`silu`/`softmax` 等由生成 Rust 运行时执行，不引入第三方 crate、不依赖 `std` 数学库。
+- **Tensor CPU 运行时**：`SvTensor` 使用 row-major 连续 `Vec<f32>` / `Vec<f64>` 缓冲与 `Rc` 共享的不可变形状元数据；值复制、传参、返回与 `reshape` 仅增加引用计数，写入运算分配新缓冲以维持值语义。广播、矩阵乘、转置、归约、`silu`/`softmax` 等由生成 Rust 运行时执行，不引入第三方 crate、不依赖 `std` 数学库。
 - **可选 C11 后端**：可输出独立 C 源码或调用用户本机 C 编译器，但目前仅支持标量程序；遇到 Tensor 时返回明确诊断。
 
 v0.1 起采用的“区域内存”以词法块为生命周期区域，引用绑定受活跃性分析和借用规则约束，禁止返回引用与嵌套引用；标量、字符串与 Tensor 运行时由 Rust/alloc 与生成程序负责，尚未实现自定义区域分配器、`own`、`unsafe` 或内存手工回收。v0.2 测试版的 Tensor 形状检查在语义阶段完成静态/符号部分，动态维度在生成运行时核验。

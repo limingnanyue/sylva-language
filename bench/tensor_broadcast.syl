@@ -1,0 +1,11 @@
+# v0.2 Tensor cyclic-broadcast benchmark: 1024 x 1024 matrix plus a 1024-element row bias.
+# Expected output: broadcast_sum=67108864
+let matrix: Tensor[f32, (1024, 1024)] = full(1024, 1024, 1.0)
+let bias: Tensor[f32, (1024)] = full(1024, 1.0)
+let mut total: f32 = 0.0
+let i: i64 = 0
+while i < 32:
+    let shifted = matrix + bias
+    total += sum(shifted)
+    i += 1
+print(f"broadcast_sum={total}")

@@ -1,16 +1,17 @@
 pub const TENSOR_RUNTIME: &str = r####"
+use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::fmt;
 
 #[derive(Clone)]
 enum SvTensorData {
-    F32(Vec<f32>),
-    F64(Vec<f64>),
+    F32(Rc<Vec<f32>>),
+    F64(Rc<Vec<f64>>),
 }
 
 #[derive(Clone)]
 struct SvTensor {
-    shape: Vec<usize>,
+    shape: Rc<Vec<usize>>,
     data: SvTensorData,
 }
 
@@ -46,8 +47,8 @@ fn sv_tensor_from_data_f32(shape: Vec<usize>, data: Vec<f32>) -> SvTensor {
         ));
     }
     SvTensor {
-        shape,
-        data: SvTensorData::F32(data),
+        shape: Rc::new(shape),
+        data: SvTensorData::F32(Rc::new(data)),
     }
 }
 
@@ -61,61 +62,61 @@ fn sv_tensor_from_data_f64(shape: Vec<usize>, data: Vec<f64>) -> SvTensor {
         ));
     }
     SvTensor {
-        shape,
-        data: SvTensorData::F64(data),
+        shape: Rc::new(shape),
+        data: SvTensorData::F64(Rc::new(data)),
     }
 }
 
 fn sv_tensor_zeros_f32(shape: Vec<usize>) -> SvTensor {
     let count = sv_tensor_numel(&shape, "zeros");
     SvTensor {
-        shape,
-        data: SvTensorData::F32(alloc::vec![0.0f32; count]),
+        shape: Rc::new(shape),
+        data: SvTensorData::F32(Rc::new(alloc::vec![0.0f32; count])),
     }
 }
 
 fn sv_tensor_zeros_f64(shape: Vec<usize>) -> SvTensor {
     let count = sv_tensor_numel(&shape, "zeros");
     SvTensor {
-        shape,
-        data: SvTensorData::F64(alloc::vec![0.0f64; count]),
+        shape: Rc::new(shape),
+        data: SvTensorData::F64(Rc::new(alloc::vec![0.0f64; count])),
     }
 }
 
 fn sv_tensor_ones_f32(shape: Vec<usize>) -> SvTensor {
     let count = sv_tensor_numel(&shape, "ones");
     SvTensor {
-        shape,
-        data: SvTensorData::F32(alloc::vec![1.0f32; count]),
+        shape: Rc::new(shape),
+        data: SvTensorData::F32(Rc::new(alloc::vec![1.0f32; count])),
     }
 }
 
 fn sv_tensor_ones_f64(shape: Vec<usize>) -> SvTensor {
     let count = sv_tensor_numel(&shape, "ones");
     SvTensor {
-        shape,
-        data: SvTensorData::F64(alloc::vec![1.0f64; count]),
+        shape: Rc::new(shape),
+        data: SvTensorData::F64(Rc::new(alloc::vec![1.0f64; count])),
     }
 }
 
 fn sv_tensor_full_f32(shape: Vec<usize>, value: f32) -> SvTensor {
     let count = sv_tensor_numel(&shape, "full");
     SvTensor {
-        shape,
-        data: SvTensorData::F32(alloc::vec![value; count]),
+        shape: Rc::new(shape),
+        data: SvTensorData::F32(Rc::new(alloc::vec![value; count])),
     }
 }
 
 fn sv_tensor_full_f64(shape: Vec<usize>, value: f64) -> SvTensor {
     let count = sv_tensor_numel(&shape, "full");
     SvTensor {
-        shape,
-        data: SvTensorData::F64(alloc::vec![value; count]),
+        shape: Rc::new(shape),
+        data: SvTensorData::F64(Rc::new(alloc::vec![value; count])),
     }
 }
 
 fn sv_tensor_reshape(tensor: &SvTensor, shape: Vec<usize>) -> SvTensor {
-    let old_count = sv_tensor_numel(&tensor.shape, "reshape");
+    let old_count = sv_tensor_numel(tensor.shape.as_slice(), "reshape");
     let new_count = sv_tensor_numel(&shape, "reshape");
     if old_count != new_count {
         sv_tensor_fail(&format!(
@@ -124,10 +125,10 @@ fn sv_tensor_reshape(tensor: &SvTensor, shape: Vec<usize>) -> SvTensor {
         ));
     }
     let data = match &tensor.data {
-        SvTensorData::F32(values) => SvTensorData::F32(values.clone()),
-        SvTensorData::F64(values) => SvTensorData::F64(values.clone()),
+        SvTensorData::F32(values) => SvTensorData::F32(Rc::clone(values)),
+        SvTensorData::F64(values) => SvTensorData::F64(Rc::clone(values)),
     };
-    SvTensor { shape, data }
+    SvTensor { shape: Rc::new(shape), data }
 }
 
 fn sv_tensor_expect_shape(tensor: &SvTensor, pattern: &[usize], label: &str) {
@@ -202,10 +203,36 @@ fn sv_tensor_broadcast_strides(input: &[usize], output: &[usize]) -> Vec<usize> 
     strides
 }
 
+// True when input data repeats as one contiguous period across the output.
+fn sv_tensor_is_cyclic_broadcast(input: &[usize], output: &[usize]) -> bool {
+    if input.len() > output.len() {
+        return false;
+    }
+    let padding = output.len() - input.len();
+    let mut active = false;
+    for axis in 0..output.len() {
+        let dim = if axis < padding {
+            1
+        } else {
+            input[axis - padding]
+        };
+        if !active {
+            if dim == 1 {
+                continue;
+            }
+            active = true;
+        }
+        if dim != output[axis] {
+            return false;
+        }
+    }
+    true
+}
+
 macro_rules! sv_define_binary_tensor_op {
     ($name:ident, $variant:ident, $op:tt) => {
         fn $name(left: &SvTensor, right: &SvTensor) -> SvTensor {
-            let shape = sv_tensor_broadcast_shape(&left.shape, &right.shape);
+            let shape = sv_tensor_broadcast_shape(left.shape.as_slice(), right.shape.as_slice());
             let count = sv_tensor_numel(&shape, "Tensor 逐元素运算");
             let (left_data, right_data) = match (&left.data, &right.data) {
                 (SvTensorData::$variant(left_values), SvTensorData::$variant(right_values)) => {
@@ -213,14 +240,40 @@ macro_rules! sv_define_binary_tensor_op {
                 }
                 _ => sv_tensor_fail("Tensor 逐元素运算两侧 dtype 不一致"),
             };
+            let left_data = left_data.as_slice();
+            let right_data = right_data.as_slice();
             let mut output = Vec::with_capacity(count);
-            if left.shape == right.shape {
-                for index in 0..count {
-                    output.push(left_data[index] $op right_data[index]);
+            if left.shape.as_slice() == right.shape.as_slice() {
+                for (&left_value, &right_value) in left_data.iter().zip(right_data.iter()) {
+                    output.push(left_value $op right_value);
+                }
+            } else if left.shape.as_slice() == shape.as_slice()
+                && sv_tensor_is_cyclic_broadcast(right.shape.as_slice(), &shape)
+            {
+                let mut right_index = 0usize;
+                let period = right_data.len();
+                for &left_value in left_data {
+                    output.push(left_value $op right_data[right_index]);
+                    right_index += 1;
+                    if right_index == period {
+                        right_index = 0;
+                    }
+                }
+            } else if right.shape.as_slice() == shape.as_slice()
+                && sv_tensor_is_cyclic_broadcast(left.shape.as_slice(), &shape)
+            {
+                let mut left_index = 0usize;
+                let period = left_data.len();
+                for &right_value in right_data {
+                    output.push(left_data[left_index] $op right_value);
+                    left_index += 1;
+                    if left_index == period {
+                        left_index = 0;
+                    }
                 }
             } else {
-                let left_strides = sv_tensor_broadcast_strides(&left.shape, &shape);
-                let right_strides = sv_tensor_broadcast_strides(&right.shape, &shape);
+                let left_strides = sv_tensor_broadcast_strides(left.shape.as_slice(), &shape);
+                let right_strides = sv_tensor_broadcast_strides(right.shape.as_slice(), &shape);
                 let mut coordinates = alloc::vec![0usize; shape.len()];
                 let mut left_index = 0usize;
                 let mut right_index = 0usize;
@@ -240,8 +293,8 @@ macro_rules! sv_define_binary_tensor_op {
                 }
             }
             SvTensor {
-                shape,
-                data: SvTensorData::$variant(output),
+                shape: Rc::new(shape),
+                data: SvTensorData::$variant(Rc::new(output)),
             }
         }
     };
@@ -263,17 +316,18 @@ macro_rules! sv_define_scalar_tensor_op {
                 SvTensorData::$variant(values) => values,
                 _ => sv_tensor_fail("Tensor 标量运算 dtype 不一致"),
             };
+            let values = values.as_slice();
             let mut output = Vec::with_capacity(values.len());
-            for &value in values {
-                output.push(if $scalar_left {
+            output.extend(values.iter().map(|&value| {
+                if $scalar_left {
                     scalar $op value
                 } else {
                     value $op scalar
-                });
-            }
+                }
+            }));
             SvTensor {
-                shape: tensor.shape.clone(),
-                data: SvTensorData::$variant(output),
+                shape: Rc::clone(&tensor.shape),
+                data: SvTensorData::$variant(Rc::new(output)),
             }
         }
     };
@@ -299,13 +353,12 @@ macro_rules! sv_define_tensor_unary_op {
                 SvTensorData::$variant(values) => values,
                 _ => sv_tensor_fail("Tensor 一元运算 dtype 不一致"),
             };
+            let values = values.as_slice();
             let mut output = Vec::with_capacity(values.len());
-            for &value in values {
-                output.push(($body)(value));
-            }
+            output.extend(values.iter().map(|&value| ($body)(value)));
             SvTensor {
-                shape: tensor.shape.clone(),
-                data: SvTensorData::$variant(output),
+                shape: Rc::clone(&tensor.shape),
+                data: SvTensorData::$variant(Rc::new(output)),
             }
         }
     };
@@ -330,26 +383,28 @@ fn sv_tensor_transpose(tensor: &SvTensor) -> SvTensor {
         .unwrap_or_else(|| sv_tensor_fail("Tensor 转置元素总数溢出"));
     let data = match &tensor.data {
         SvTensorData::F32(values) => {
+            let values = values.as_slice();
             let mut output = alloc::vec![0.0f32; count];
             for row in 0..rows {
                 for col in 0..cols {
                     output[col * rows + row] = values[row * cols + col];
                 }
             }
-            SvTensorData::F32(output)
+            SvTensorData::F32(Rc::new(output))
         }
         SvTensorData::F64(values) => {
+            let values = values.as_slice();
             let mut output = alloc::vec![0.0f64; count];
             for row in 0..rows {
                 for col in 0..cols {
                     output[col * rows + row] = values[row * cols + col];
                 }
             }
-            SvTensorData::F64(output)
+            SvTensorData::F64(Rc::new(output))
         }
     };
     SvTensor {
-        shape: alloc::vec![cols, rows],
+        shape: Rc::new(alloc::vec![cols, rows]),
         data,
     }
 }
@@ -363,6 +418,8 @@ macro_rules! sv_define_tensor_matmul {
                 }
                 _ => sv_tensor_fail("矩阵乘法 @ 两侧 dtype 不一致"),
             };
+            let left_data = left_data.as_slice();
+            let right_data = right_data.as_slice();
             match (left.shape.as_slice(), right.shape.as_slice()) {
                 ([m, k1], [k2, n]) => {
                     let (m, k, n) = (*m, *k1, *n);
@@ -391,8 +448,8 @@ macro_rules! sv_define_tensor_matmul {
                         }
                     }
                     SvTensor {
-                        shape: alloc::vec![m, n],
-                        data: SvTensorData::$variant(output),
+                        shape: Rc::new(alloc::vec![m, n]),
+                        data: SvTensorData::$variant(Rc::new(output)),
                     }
                 }
                 ([k1], [k2, n]) => {
@@ -416,8 +473,8 @@ macro_rules! sv_define_tensor_matmul {
                         }
                     }
                     SvTensor {
-                        shape: alloc::vec![n],
-                        data: SvTensorData::$variant(output),
+                        shape: Rc::new(alloc::vec![n]),
+                        data: SvTensorData::$variant(Rc::new(output)),
                     }
                 }
                 ([m, k1], [k2]) => {
@@ -441,8 +498,8 @@ macro_rules! sv_define_tensor_matmul {
                         output[row] = sum;
                     }
                     SvTensor {
-                        shape: alloc::vec![m],
-                        data: SvTensorData::$variant(output),
+                        shape: Rc::new(alloc::vec![m]),
+                        data: SvTensorData::$variant(Rc::new(output)),
                     }
                 }
                 _ => sv_tensor_fail(&format!(
@@ -472,6 +529,7 @@ macro_rules! sv_define_tensor_reductions {
                 SvTensorData::$variant(values) => values,
                 _ => sv_tensor_fail("Tensor sum dtype 错误"),
             };
+            let values = values.as_slice();
             let mut total: $ty = 0.0;
             for &value in values {
                 total += value;
@@ -484,6 +542,7 @@ macro_rules! sv_define_tensor_reductions {
                 SvTensorData::$variant(values) => values,
                 _ => sv_tensor_fail("Tensor mean dtype 错误"),
             };
+            let values = values.as_slice();
             if values.is_empty() {
                 sv_tensor_fail("mean 不能作用于空 Tensor");
             }
@@ -549,14 +608,15 @@ fn sv_tensor_silu_f32(tensor: &SvTensor) -> SvTensor {
         SvTensorData::F32(values) => values,
         _ => sv_tensor_fail("silu dtype 错误"),
     };
+    let values = values.as_slice();
     let mut output = Vec::with_capacity(values.len());
     for &value in values {
         let x = value as f64;
         output.push((x / (1.0 + sv_exp_f64(-x))) as f32);
     }
     SvTensor {
-        shape: tensor.shape.clone(),
-        data: SvTensorData::F32(output),
+        shape: Rc::clone(&tensor.shape),
+        data: SvTensorData::F32(Rc::new(output)),
     }
 }
 
@@ -565,13 +625,14 @@ fn sv_tensor_silu_f64(tensor: &SvTensor) -> SvTensor {
         SvTensorData::F64(values) => values,
         _ => sv_tensor_fail("silu dtype 错误"),
     };
+    let values = values.as_slice();
     let mut output = Vec::with_capacity(values.len());
     for &value in values {
         output.push(value / (1.0 + sv_exp_f64(-value)));
     }
     SvTensor {
-        shape: tensor.shape.clone(),
-        data: SvTensorData::F64(output),
+        shape: Rc::clone(&tensor.shape),
+        data: SvTensorData::F64(Rc::new(output)),
     }
 }
 
@@ -580,6 +641,7 @@ fn sv_tensor_softmax_f32(tensor: &SvTensor) -> SvTensor {
         SvTensorData::F32(values) => values,
         _ => sv_tensor_fail("softmax dtype 错误"),
     };
+    let values = values.as_slice();
     let Some(last) = tensor.shape.last().copied() else {
         sv_tensor_fail("softmax 需要至少 1 维 Tensor");
     };
@@ -612,8 +674,8 @@ fn sv_tensor_softmax_f32(tensor: &SvTensor) -> SvTensor {
         }
     }
     SvTensor {
-        shape: tensor.shape.clone(),
-        data: SvTensorData::F32(output),
+        shape: Rc::clone(&tensor.shape),
+        data: SvTensorData::F32(Rc::new(output)),
     }
 }
 
@@ -622,6 +684,7 @@ fn sv_tensor_softmax_f64(tensor: &SvTensor) -> SvTensor {
         SvTensorData::F64(values) => values,
         _ => sv_tensor_fail("softmax dtype 错误"),
     };
+    let values = values.as_slice();
     let Some(last) = tensor.shape.last().copied() else {
         sv_tensor_fail("softmax 需要至少 1 维 Tensor");
     };
@@ -654,8 +717,8 @@ fn sv_tensor_softmax_f64(tensor: &SvTensor) -> SvTensor {
         }
     }
     SvTensor {
-        shape: tensor.shape.clone(),
-        data: SvTensorData::F64(output),
+        shape: Rc::clone(&tensor.shape),
+        data: SvTensorData::F64(Rc::new(output)),
     }
 }
 
@@ -734,10 +797,10 @@ impl fmt::Display for SvTensor {
         let mut offset = 0usize;
         match &self.data {
             SvTensorData::F32(values) => {
-                sv_display_values_f32(formatter, values, &self.shape, 0, &mut offset)
+                sv_display_values_f32(formatter, values.as_slice(), self.shape.as_slice(), 0, &mut offset)
             }
             SvTensorData::F64(values) => {
-                sv_display_values_f64(formatter, values, &self.shape, 0, &mut offset)
+                sv_display_values_f64(formatter, values.as_slice(), self.shape.as_slice(), 0, &mut offset)
             }
         }
     }

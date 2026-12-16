@@ -1,4 +1,4 @@
-[CmdletBinding()]
+﻿[CmdletBinding()]
 param(
     [string]$Cargo = $(if ($env:CARGO) { $env:CARGO } else { 'cargo' }),
     [string]$Rustc = $(if ($env:RUSTC) { $env:RUSTC } else { 'rustc' }),
@@ -158,7 +158,12 @@ foreach ($file in $files) {
 [IO.File]::WriteAllLines((Join-Path $stage 'SHA256SUMS.txt'), $manifestLines.ToArray(), [Text.UTF8Encoding]::new($false))
 
 Add-Type -AssemblyName System.IO.Compression.FileSystem
-[IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, [IO.Compression.CompressionLevel]::Optimal, $true)
+# Prefer SmallestSize when the host .NET runtime supports it (PowerShell 7); Windows PowerShell 5.1 falls back to Optimal.
+$compressionLevel = [IO.Compression.CompressionLevel]::Optimal
+if ([Enum]::GetNames([IO.Compression.CompressionLevel]) -contains 'SmallestSize') {
+    $compressionLevel = [Enum]::Parse([IO.Compression.CompressionLevel], 'SmallestSize')
+}
+[IO.Compression.ZipFile]::CreateFromDirectory($stage, $zip, $compressionLevel, $true)
 $zipHash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText($zipHashFile, "$zipHash  $(Split-Path -Leaf $zip)`n", [Text.UTF8Encoding]::new($false))
 
