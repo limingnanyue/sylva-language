@@ -249,6 +249,56 @@ print(f"value={original}")
 }
 
 #[test]
+fn tensor_print_and_fstring_snapshot_before_later_mutation() {
+    let project = TempProject::new();
+    let program = r#"
+def bump(p: &mut Tensor[f32, (1)]) -> i64:
+    *p += 1.0
+    return 7
+
+let values: Tensor[f32, (1)] = [1]
+print(values, bump(&mut values), values)
+let message = f"{values}:{bump(&mut values)}:{values}"
+print(message)
+"#;
+    let output = run_program(&project, program);
+    assert!(output.contains("tensor<f32, (1)>\n[1] 7 tensor<f32, (1)>\n[2]"));
+    assert!(output.contains("tensor<f32, (1)>\n[2]:7:tensor<f32, (1)>\n[3]"));
+}
+
+#[test]
+fn tensor_references_support_dynamic_shapes_with_runtime_checks() {
+    let project = TempProject::new();
+    let program = r#"
+def show(t: &Tensor[f32, *]) -> void:
+    print(*t)
+
+def bump(t: &mut Tensor[f32, *], delta: f32) -> void:
+    *t += delta
+
+let a: Tensor[f32, (2)] = [1, 2]
+show(&a)
+let reader = &a
+show(reader)
+bump(&mut a, 3.0)
+print(a)
+let writer = &mut a
+bump(writer, 1.0)
+print(a)
+"#;
+    let output = run_program(&project, program);
+    assert!(output.contains("tensor<f32, (2)>\n[1, 2]"));
+    assert!(output.contains("tensor<f32, (2)>\n[4, 5]"));
+    assert!(output.contains("tensor<f32, (2)>\n[5, 6]"));
+
+    assert_runtime_tensor_error(
+        &project,
+        "def only_two(t: &Tensor[f32, (2)]) -> void:\n    print(*t)\nlet d: Tensor[f32, *] = [1]\nonly_two(&d)\n",
+        "参数 `t` 的 Tensor 形状不匹配",
+    );
+}
+
+#[test]
 fn tensor_static_shape_and_literal_diagnostics() {
     let cases = [
         ("let x: Tensor[i64, (2)] = [1, 2]\n", "仅支持 f32 或 f64"),

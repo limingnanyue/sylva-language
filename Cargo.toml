@@ -1,6 +1,6 @@
 [package]
 name = "sylva"
-version = "0.2.0-test.2"
+version = "0.2.0-test.3"
 edition = "2021"
 license = "Apache-2.0"
 description = "The Sylva programming language compiler (Rust bootstrap, v0.2 Tensor CPU test)"

@@ -561,6 +561,49 @@ impl Checker {
             .map_err(|err| err.to_string())
     }
 
+    fn tensor_ref_inner_compatible(&self, target: &Type, actual: &Type) -> bool {
+        match (target, actual) {
+            (
+                Type::Tensor {
+                    dtype: target_dtype,
+                    shape: target_shape,
+                },
+                Type::Tensor {
+                    dtype: actual_dtype,
+                    shape: actual_shape,
+                },
+            ) => {
+                target_dtype == actual_dtype
+                    && shape::unify_annotation(
+                        target_shape,
+                        actual_shape,
+                        &self.current_formal_symbols,
+                    )
+                    .is_ok()
+            }
+            _ => target == actual,
+        }
+    }
+
+    fn reference_argument_compatible(&self, target: &Type, actual: &Type) -> bool {
+        match (target, actual) {
+            (
+                Type::Ref {
+                    mutable: target_mutable,
+                    inner: target_inner,
+                },
+                Type::Ref {
+                    mutable: actual_mutable,
+                    inner: actual_inner,
+                },
+            ) => {
+                (!*target_mutable || *actual_mutable)
+                    && self.tensor_ref_inner_compatible(target_inner, actual_inner)
+            }
+            _ => false,
+        }
+    }
+
     fn check_tensor_compound_operator(
         &mut self,
         op: &str,
@@ -734,7 +777,7 @@ impl Checker {
                             "不能把共享引用 `&T` 当作可变引用 `&mut T` 使用",
                         ));
                     }
-                    if **expected_inner != operand_type {
+                    if !self.tensor_ref_inner_compatible(expected_inner, &operand_type) {
                         return Err(error(
                             expression.span,
                             format!(
@@ -1506,7 +1549,7 @@ impl Checker {
             ));
         }
         let actual = self.check_expr(argument, Some(param), true)?;
-        if !actual.is_reference() || !compatible(param, &actual) {
+        if !actual.is_reference() || !self.reference_argument_compatible(param, &actual) {
             let action = if *param_mutable {
                 "可变引用 `&mut 变量`"
             } else {

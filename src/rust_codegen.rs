@@ -402,25 +402,35 @@ fn emit_function(
         &format!("fn {}({params}){ret} {{", function_name(&function.name)),
     );
     for (index, param) in function.params.iter().enumerate() {
-        if let Type::Tensor { shape, .. } = &param_types[index] {
-            if let Some(pattern) = tensor_shape_pattern(shape) {
-                let label = format!("函数 `{}` 的参数 `{}`", function.name, param.name);
-                line(
-                    out,
-                    1,
-                    &format!(
-                        "sv_tensor_expect_shape(&{}, &{pattern}, {});",
-                        ident(param.binding),
-                        rust_string(&label)
-                    ),
-                );
-            }
+        let (shape, place) = match &param_types[index] {
+            Type::Tensor { shape, .. } => (shape, ident(param.binding)),
+            Type::Ref { inner, .. } => match inner.as_ref() {
+                Type::Tensor { shape, .. } => (shape, format!("(*{})", ident(param.binding))),
+                _ => continue,
+            },
+            _ => continue,
+        };
+        if let Some(pattern) = tensor_shape_pattern(shape) {
+            let label = format!("函数 `{}` 的参数 `{}`", function.name, param.name);
+            line(
+                out,
+                1,
+                &format!(
+                    "sv_tensor_expect_shape(&{place}, &{pattern}, {});",
+                    rust_string(&label)
+                ),
+            );
         }
     }
     let mut symbol_locals: HashMap<String, String> = HashMap::new();
     for (index, param) in function.params.iter().enumerate() {
-        let Type::Tensor { shape, .. } = &param_types[index] else {
-            continue;
+        let (shape, place) = match &param_types[index] {
+            Type::Tensor { shape, .. } => (shape, ident(param.binding)),
+            Type::Ref { inner, .. } => match inner.as_ref() {
+                Type::Tensor { shape, .. } => (shape, format!("(*{})", ident(param.binding))),
+                _ => continue,
+            },
+            _ => continue,
         };
         let TensorShape::Known(dims) = shape else {
             continue;
@@ -429,7 +439,7 @@ fn emit_function(
             let DimSpec::Symbol(name) = dim else {
                 continue;
             };
-            let access = format!("{}.shape[{axis}]", ident(param.binding));
+            let access = format!("({place}).shape[{axis}]");
             if let Some(existing) = symbol_locals.get(name) {
                 let message = format!(
                     "函数 `{}` 的符号维度 `{name}` 在参数间不一致",
@@ -513,25 +523,28 @@ impl Emitter<'_> {
                     ),
                 );
                 let binding_type = self.binding(*binding)?.ty.clone();
-                if let Type::Tensor { shape, .. } = &binding_type {
+                let tensor_binding = match &binding_type {
+                    Type::Tensor { shape, .. } => Some((shape, ident(*binding))),
+                    Type::Ref { inner, .. } => match inner.as_ref() {
+                        Type::Tensor { shape, .. } => {
+                            Some((shape, format!("(*{})", ident(*binding))))
+                        }
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some((shape, place)) = tensor_binding {
                     if let Some(pattern) = tensor_shape_pattern(shape) {
                         line(
                             out,
                             depth,
                             &format!(
-                                "sv_tensor_expect_shape(&{}, &{pattern}, {});",
-                                ident(*binding),
+                                "sv_tensor_expect_shape(&{place}, &{pattern}, {});",
                                 rust_string("变量形状标注")
                             ),
                         );
                     }
-                    self.emit_tensor_symbol_checks(
-                        out,
-                        depth,
-                        shape,
-                        &ident(*binding),
-                        "变量形状标注",
-                    );
+                    self.emit_tensor_symbol_checks(out, depth, shape, &place, "变量形状标注");
                 }
             }
             Stmt::Assign {
@@ -939,8 +952,8 @@ impl Emitter<'_> {
         }
     }
 
-    fn display_expr(&self, expression: &Expr) -> Result<String, String> {
-        if expression.ty.as_ref().is_some_and(Type::is_tensor) {
+    fn display_expr(&self, expression: &Expr, allow_borrow: bool) -> Result<String, String> {
+        if allow_borrow && expression.ty.as_ref().is_some_and(Type::is_tensor) {
             match &expression.kind {
                 ExprKind::Name(_) => {
                     let binding = expression
@@ -1195,9 +1208,10 @@ impl Emitter<'_> {
         let format = (0..args.len()).map(|_| "{}").collect::<Vec<_>>().join(" ");
         let mut bindings = Vec::new();
         let mut names = Vec::new();
-        for arg in args {
+        for (index, arg) in args.iter().enumerate() {
             let name = self.fresh_temp();
-            let expression = self.display_expr(arg)?;
+            let later_may_call = args[index + 1..].iter().any(expr_may_call_user_function);
+            let expression = self.display_expr(arg, !later_may_call)?;
             names.push(name.clone());
             bindings.push((name, expression));
         }
@@ -1213,7 +1227,7 @@ impl Emitter<'_> {
         let mut format = String::new();
         let mut bindings = Vec::new();
         let mut names = Vec::new();
-        for part in parts {
+        for (part_index, part) in parts.iter().enumerate() {
             match part {
                 FStringPart::Text(text) => {
                     for ch in text.chars() {
@@ -1226,7 +1240,11 @@ impl Emitter<'_> {
                 FStringPart::Value(value) => {
                     format.push_str("{}");
                     let name = self.fresh_temp();
-                    let expression = self.display_expr(value)?;
+                    let later_may_call = parts[part_index + 1..].iter().any(|later| match later {
+                        FStringPart::Value(value) => expr_may_call_user_function(value),
+                        FStringPart::Text(_) => false,
+                    });
+                    let expression = self.display_expr(value, !later_may_call)?;
                     names.push(name.clone());
                     bindings.push((name, expression));
                 }
@@ -1281,6 +1299,32 @@ fn block_expression(bindings: &[(String, String)], tail: String) -> String {
     out.push_str(&tail);
     out.push_str(" }");
     out
+}
+
+fn expr_may_call_user_function(expression: &Expr) -> bool {
+    match &expression.kind {
+        ExprKind::Call { name, args } => {
+            (name != "print" && !is_tensor_builtin(name))
+                || args.iter().any(expr_may_call_user_function)
+        }
+        ExprKind::Unary { value, .. }
+        | ExprKind::Ref { value, .. }
+        | ExprKind::Deref { value }
+        | ExprKind::Transpose { value } => expr_may_call_user_function(value),
+        ExprKind::Binary { left, right, .. } => {
+            expr_may_call_user_function(left) || expr_may_call_user_function(right)
+        }
+        ExprKind::TensorLiteral(items) => items.iter().any(expr_may_call_user_function),
+        ExprKind::FString(parts) => parts.iter().any(|part| match part {
+            FStringPart::Text(_) => false,
+            FStringPart::Value(value) => expr_may_call_user_function(value),
+        }),
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Bool(_)
+        | ExprKind::String(_)
+        | ExprKind::Name(_) => false,
+    }
 }
 
 fn format_args(values: Vec<String>) -> String {

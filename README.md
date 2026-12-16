@@ -2,9 +2,9 @@
 
 **Read and write like Python, control like Rust, run like C++.**
 
-Sylva 是一门 Windows 优先的静态编译语言。当前 `v0.2.0-test.2` 是 Tensor CPU 测试预发布版：在保持 v0.1 标量语言与独立 Windows 工具链的基础上，加入原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活。
+Sylva 是一门 Windows 优先的静态编译语言。当前 `v0.2.0-test.3` 是 Tensor CPU 测试预发布版：在保持 v0.1 标量语言与独立 Windows 工具链的基础上，加入原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活。
 
-## v0.2.0-test.2 新增能力
+## v0.2.0-test.3 新增能力
 
 - 原生 Tensor 类型：`Tensor[f32, (2, 3)]`、`Tensor[f64, (M, N)]` 与完全动态形状 `Tensor[f32, *]`。
 - 嵌套数值列表张量字面量；`zeros`、`ones`、`full`、`reshape` 创建/变形内建。
@@ -20,11 +20,11 @@ v0.1.1 仍是当前稳定基线；v0.2 测试版用于验证 Tensor 语义与 CP
 
 ## 下载与使用（Windows x64）
 
-Windows x64 用户请前往 [v0.2.0-test.2 预发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0-test.2) 下载：
+Windows x64 用户请前往 [v0.2.0-test.3 预发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0-test.3) 下载：
 
-- `sylva-0.2.0-test.2-windows-x64.zip`：独立可用的编译器、Tensor CPU 运行时与内置编译工具链。
-- `sylva-0.2.0-test.2-windows-x64.zip.sha256`：压缩包 SHA-256。
-- `sylva-0.2.0-test.2-source.zip` / `.tar.gz`：测试版源码归档与校验文件。
+- `sylva-0.2.0-test.3-windows-x64.zip`：独立可用的编译器、Tensor CPU 运行时与内置编译工具链。
+- `sylva-0.2.0-test.3-windows-x64.zip.sha256`：压缩包 SHA-256。
+- `sylva-0.2.0-test.3-source.zip` / `.tar.gz`：测试版源码归档与校验文件。
 
 解压后无需安装 Rust、Cargo、Visual Studio 或 Windows SDK：
 
@@ -57,7 +57,7 @@ print(probabilities)
 
 ```text
 tensor<f32, (2, 2)>
-[[5, 6],
+[[5, 7],
  [11, 13]]
 ```
 
