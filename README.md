@@ -14,7 +14,7 @@ Sylva 是一门 Windows 优先的静态编译语言。当前最新正式稳定�
 - **HTTP/1.1 有界解析**：`Content-Length` 请求体与 `Expect: 100-continue`；`Connection: keep-alive` 默认持久连接与 `close`；`HEAD` 自动映射到 `GET` 路由且无响应体；`404`、`405`（带 `Allow`）、`500`（处理器失败隔离且服务器继续运行）、`400`、`408`、`413`、`414`、`431`、`501`（未知方法与 `Transfer-Encoding`）、`505`。请求行 ≤ 4096 字节、单头行 ≤ 8192 字节、头数量 ≤ 100、头块 ≤ 32 KiB、请求体默认 65536 字节（`server.max_body` 可调，硬上限 16 MiB）。端口占用、畸形请求、提前断开与超时均给出明确诊断而不崩溃。
 - **并发与协作**：每个连接是独立协作任务，处理器内 `sleep_ms`/`await` 不阻塞其他连接；`server.shutdown()` 在处理器内调用时当前响应仍完整送达，随后排空在途任务、输出停止消息并正常退出。Windows 服务端以非阻塞 Winsock + `WSAPoll` 轮询，Linux 以 `accept` 辅助线程把连接交给单线程协作调度器。
 - **示例与测试**：新增 `examples/http_hello.syl`、`examples/http_routes.syl`、`examples/tasks_demo.syl`；新增 `tests/http_tasks_cli.rs` 28 项集成测试（导入/类型/保留名诊断、路由校验、任务结果与失败传播、引用逃逸、`debug_exchange` 各类请求与错误、处理器 500 隔离、真实回环端到端、并发连接、408 超时/413 限制/提前断开、端口占用与 C 后端诊断）。连同既有 40 项，自动化测试总数为 68 项。
-- **限制**：`v0.3` 不实现 TLS/HTTPS、HTTP/2、WebSocket、分块传输编码、路径参数模板、JSON 标准库、中间件、静态文件托管、除 `sylva.http` 外的模块导入或包管理；C 后端（`--emit-c`/`--cc`）对协程与 `sylva.http` 程序返回“仅支持默认 Rust 后端”的明确诊断。Linux 生成运行时通过交叉目标类型检查与 CI 配置，本机 Windows 完成回环实机验证。
+- **限制**：`v0.3` 不实现 TLS/HTTPS、HTTP/2、WebSocket、分块传输编码、路径参数模板、JSON 标准库、中间件、静态文件托管、除 `sylva.http` 外的模块导入或包管理；C 后端（`--emit-c`/`--cc`）对协程与 `sylva.http` 程序返回“仅支持默认 Rust 后端”的明确诊断。Linux 生成运行时通过交叉目标类型检查，并由 GitHub Actions `ubuntu-latest` 实机运行全部 68 项测试通过（CI run 50659029895）；Windows 本机与 `windows-latest` 完成任务与回环 HTTP 验证。
 ## v0.2.1 完整版范围（源码完成，待发布）
 
 - `@` 支持一维向量点积 `(K) @ (K) -> f32/f64`，覆盖 `f32` / `f64`、符号维度和已知秩动态维度；空向量返回 `0`，内维不匹配在编译期或运行期给出明确诊断。

@@ -35,7 +35,7 @@
 ### 已知限制
 
 - `sylva.http` 为单线程协作式最小服务器：不实现 TLS/HTTPS、HTTP/2、WebSocket、分块请求/响应编码、反向代理、路径参数模板、JSON 标准库、中间件、静态文件托管与跨进程共享监听。
-- Linux 运行时通过 `x86_64-unknown-linux-gnu` 目标的类型检查与 GitHub Actions CI 验证；本机为 Windows 主机，未在本地 Linux 内核上直接运行。
+- Linux 运行时通过 `x86_64-unknown-linux-gnu` 目标的交叉类型检查与 GitHub Actions `ubuntu-latest` 实机验证：CI run 50659029895 在 Linux 内核上运行全部 68 项测试（含真实回环 HTTP、并发连接、超时与优雅关闭）通过；Windows `windows-latest` 任务同样通过。GitHub pre-release 与正式版发布状态见更新日志末尾的发布记录。
 - `spawn(expr)` 在任务首次被调度时求值；没有显式捕获列表，闭包不能作为值传递。除 `sylva.http` 外尚无其它模块导入。
 - 处理器不能直接读取原始套接字或进行流式读写；响应体在内存中完整构造（发送超时 15 秒）。`Response` 构造暂不支持 `headers=` 参数，需用 `with_header`/`set_header`。
 

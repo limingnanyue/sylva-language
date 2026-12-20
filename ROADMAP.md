@@ -30,15 +30,16 @@
 
 v0.2 范围、语法、迭代里程碑和验收记录见 [`docs/v0.2-plan.md`](docs/v0.2-plan.md)。
 
-## v0.3：并发与后端服务（`0.3.0-test.1` 测试预发布，M1–M4 已实现）
+## v0.3：并发与后端服务（`0.3.0-test.1` 测试预发布，M1–M5 已实现，待转正式版）
 
 - [x] 顶层模块导入最小闭环：`import sylva.http [as alias]`、`from sylva.http import Request, Response, Server, server [as alias]`，未知模块/导出/重复导入诊断，既有无模块程序兼容。
 - [x] 轻量协程：`spawn(expr)`、`await(task)`、`raise(message)`、`sleep_ms(ms)`、`yield_now()`；`Task[T]` 句柄/结果按值移动、单线程 FIFO 就绪队列、协作式调度与公平轮次；Windows `kernel32` fiber（`no_std + alloc`）与 Linux `ucontext` 双平台实现；任务失败传播、未等待失败报告与引用逃逸编译期拒绝。
 - [x] `sylva.http`：`Request`/`Response`/`server` 类型与内建；`server.route/listen/shutdown/reset/debug_exchange` 与 `max_body`/`timeout_ms`/`keepalive`/`routes`/`shutdown` 属性；静态路由、`GET/POST/...` 方法与 `HEAD` 自动支持、404/405/500、框架错误页、`Content-Length`、`Connection: close`/`keep-alive`、UTF-8 文本与二进制响应体。
 - [x] HTTP/1.1 有界解析：请求行/头行/头数量/头总量/请求体硬上限、`Content-Length` 校验、`Transfer-Encoding` 拒绝、超时 408、畸形请求 400/414/431/501/505、端口占用与套接字错误诊断；单线程协作式多连接处理与处理器故障隔离。
 - [x] `examples/http_hello.syl`、`examples/http_routes.syl`、`examples/tasks_demo.syl`；`tests/http_tasks_cli.rs` 28 项集成测试（含真实回环 HTTP 端到端、并发连接、超时与优雅关闭）。
-- [x] 文档、CHANGELOG、语言手册与版本号进入 `0.3.0-test.1`；Windows 独立发布包脚本与便携验证覆盖 v0.3 示例；Linux 运行时通过交叉目标类型检查与 CI 配置。
-- [ ] M5：Linux CI 实机门禁确认后发布 GitHub pre-release；完成全部验收后整理稳定改动到 `main` 并发布 `v0.3.0` 正式版。
+- [x] 文档、CHANGELOG、语言手册与版本号进入 `0.3.0-test.1`；Windows 独立发布包脚本与便携验证覆盖 v0.3 示例；Linux 运行时通过交叉目标类型检查，并在 GitHub Actions `ubuntu-latest` 实机运行全部 68 项测试通过（CI run 50659029895），`windows-latest` 同样通过。
+- [x] M5（测试预发布）：Linux 实机 CI 门禁通过，发布 `v0.3.0-test.1` GitHub pre-release（`prerelease=true`，不设为 Latest），上传 Windows 独立包、源码归档与校验文件。
+- [ ] 完成全部验收与后续缺陷收敛后整理稳定改动到 `main` 并发布 `v0.3.0` 正式版。
 
 完整范围、语法基线、M0–M5 里程碑与验收矩阵见 [`docs/v0.3-plan.md`](docs/v0.3-plan.md)。
 

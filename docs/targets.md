@@ -5,7 +5,7 @@
 | 目标 | 编译器宿主 | 生成程序 | 发布包 | 状态 |
 | --- | --- | --- | --- | --- |
 | Windows x64（`x86_64-pc-windows-msvc`） | 支持 | 原生 `.exe` + `.pdb` | 独立 zip | 主要目标；已在 Windows x64 验证标量、CPU Tensor、v0.3 协程与 `sylva.http` 回环服务 |
-| Linux x64（`x86_64-unknown-linux-gnu`） | 支持 | 原生 ELF 可执行文件 | 源码构建 | 通过 CI 验证标量与 CPU Tensor；v0.3 协程（`ucontext`）与 HTTP（`std::net`）生成代码通过交叉目标类型检查，实机回环由 Linux CI 门禁确认 |
+| Linux x64（`x86_64-unknown-linux-gnu`） | 支持 | 原生 ELF 可执行文件 | 源码构建 | 通过 CI 验证标量与 CPU Tensor；v0.3 协程（`ucontext`）与 HTTP（`std::net`）生成代码通过交叉目标类型检查，并在 `ubuntu-latest` 实机运行全部 68 项测试（含真实回环 HTTP）通过 |
 | macOS | 不支持 | — | — | 不在当前支持范围 |
 | WebAssembly (`wasm32`) | 不支持 | — | — | 后续里程碑方向 |
 
