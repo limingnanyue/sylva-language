@@ -1,12 +1,16 @@
 mod ast;
 mod borrow;
 mod codegen;
+mod http_runtime;
 mod lexer;
 mod literal;
 mod parser;
+mod runtime_linux;
+mod runtime_windows;
 mod rust_codegen;
 mod semantic;
 mod shape;
+mod task_runtime;
 mod tensor_runtime;
 
 use std::env;
@@ -33,17 +37,40 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         return Err("缺少命令".into());
     };
     if command == "--help" || command == "-h" || command == "help" {
+        if let Some(extra) = args.get(1) {
+            return Err(format!("`{command}` 不接受参数 `{extra}`"));
+        }
         print_usage();
         return Ok(());
     }
     if command == "--version" || command == "-V" || command == "version" {
+        if let Some(extra) = args.get(1) {
+            return Err(format!("`{command}` 不接受参数 `{extra}`"));
+        }
         println!("sylva {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let source = args
-        .get(1)
-        .filter(|arg| !arg.starts_with('-'))
-        .ok_or_else(|| format!("命令 `{command}` 缺少 .syl 源文件"))?;
+    // Validate the sub-command before touching the filesystem so that a typo
+    // in the command is not reported as a missing source file.
+    let known = matches!(command, "check" | "build" | "run");
+    if !known {
+        if command.starts_with('-') {
+            return Err(format!(
+                "未知选项 `{command}`。运行 `sylva --help` 查看用法"
+            ));
+        }
+        return Err(format!(
+            "未知命令 `{command}`。可用命令：check、build、run；运行 `sylva --help` 查看用法"
+        ));
+    }
+    let Some(source) = args.get(1).filter(|arg| !arg.starts_with('-')) else {
+        let usage = match command {
+            "check" => "sylva check <source.syl>",
+            "build" => "sylva build <source.syl> [-o <output>] [--emit-c] [--cc <compiler>]",
+            _ => "sylva run <source.syl> [-o <output>]",
+        };
+        return Err(format!("命令 `{command}` 缺少 .syl 源文件；用法：{usage}"));
+    };
     let source_path = PathBuf::from(source);
     let text = fs::read_to_string(&source_path)
         .map_err(|e| format!("无法读取 {}：{e}", source_path.display()))?;
@@ -89,7 +116,9 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
-        other => Err(format!("未知命令 `{other}`。运行 `sylva --help` 查看用法")),
+        other => Err(format!(
+            "未知命令 `{other}`。可用命令：check、build、run；运行 `sylva --help` 查看用法"
+        )),
     }
 }
 
@@ -157,8 +186,11 @@ fn build_command(
             std::process::id(),
             unique_build_id()
         ));
-        fs::write(&rust_file, rust_codegen::generate_rust(checked)?)
-            .map_err(|e| format!("无法写入临时 Rust 源码：{e}"))?;
+        let generated = rust_codegen::generate_rust(checked)?;
+        if let Ok(dump) = env::var("SYLVA_DUMP_RUST") {
+            let _ = fs::write(dump, &generated);
+        }
+        fs::write(&rust_file, generated).map_err(|e| format!("无法写入临时 Rust 源码：{e}"))?;
         let status = invoke_rustc(&rustc, &rust_file, &output)
             .map_err(|e| format!("{e}；生成的 Rust 源码保留在 {}", rust_file.display()))?;
         (status, rust_file)
@@ -499,7 +531,7 @@ fn unique_build_id() -> String {
 }
 fn print_usage() {
     println!(
-        "Sylva {version} — Read and write like Python, control like Rust, run like C++.\n\n用法：\n  sylva --version\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认使用随附或本机的 Rust CPU 后端生成原生程序；指定 `--cc` 后使用可选 C11 标量后端。\nWindows x64 默认生成 .exe 和 PDB 调试符号；发布版无需单独安装 Rust 或 MSVC。\n支持：i32/i64/u32/u64/f32/f64/bool/string、引用与借用检查、函数、if/elif/else、while、range（含步长）、print、f-string、raw string，以及 Tensor[f32|f64, shape]、广播、@（含一维点积）、.T、zeros/ones/full/reshape/randn/set_seed、to_f32/to_f64、abs/sqrt/exp/log/sigmoid/tanh、sum/mean/relu/silu/softmax。\nTensor/随机 CPU 运行时仅支持默认 Rust 后端；C11 后端支持标量并会对 Tensor 或 set_seed 返回明确诊断。",
+        "Sylva {version} — Read and write like Python, control like Rust, run like C++.\n\n用法：\n  sylva --version\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认使用随附或本机的 Rust CPU 后端生成原生程序；指定 `--cc` 后使用可选 C11 标量后端。\nWindows x64 默认生成 .exe 和 PDB 调试符号；发布版无需单独安装 Rust 或 MSVC。\n支持：i32/i64/u32/u64/f32/f64/bool/string、引用与借用检查、函数、if/elif/else、while、range（含步长）、print、f-string、raw string，以及 Tensor[f32|f64, shape]、广播、@（含一维点积）、.T、zeros/ones/full/reshape/randn/set_seed、to_f32/to_f64、abs/sqrt/exp/log/sigmoid/tanh、sum/mean/relu/silu/softmax。\nv0.3 新增：轻量协程 spawn/await/raise/sleep_ms/yield_now（单线程协作式调度）与内置模块 sylva.http（import sylva.http as http、from sylva.http import Request, Response, server；server.route/listen/shutdown/debug_exchange，Request/Response 访问器，404/405/500/400/408/413/431/501 等 HTTP/1.1 状态）。\nTensor/随机、协程与 sylva.http 运行时仅支持默认 Rust 后端；C11 后端支持标量并会对 Tensor、set_seed、协程或 HTTP 返回明确诊断。",
         version = env!("CARGO_PKG_VERSION")
     );
 }

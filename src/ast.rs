@@ -93,6 +93,17 @@ pub enum Type {
         dtype: TensorDtype,
         shape: TensorShape,
     },
+    Task {
+        inner: Box<Type>,
+    },
+    Request,
+    Response,
+    Server,
+    /// Internal type of a bare function name passed as a route handler; it is
+    /// never nameable in source code.
+    Handler,
+    /// Internal type of `raise(...)`, which never returns a value.
+    Never,
 }
 
 impl Type {
@@ -138,6 +149,13 @@ impl Type {
     pub fn is_tensor(&self) -> bool {
         matches!(self, Self::Tensor { .. })
     }
+
+    /// Types that can be stored in variables and returned from functions: not
+    /// `void`, `never`, or a plain handler reference. Task handles themselves
+    /// are allowed as values.
+    pub fn is_value_type(&self) -> bool {
+        !matches!(self, Self::Never | Self::Handler)
+    }
 }
 
 impl fmt::Display for Type {
@@ -160,6 +178,12 @@ impl fmt::Display for Type {
                 }
             }
             Self::Tensor { dtype, shape } => write!(formatter, "Tensor[{dtype}, {shape}]"),
+            Self::Task { inner } => write!(formatter, "Task[{inner}]"),
+            Self::Request => formatter.write_str("Request"),
+            Self::Response => formatter.write_str("Response"),
+            Self::Server => formatter.write_str("Server"),
+            Self::Handler => formatter.write_str("路由处理器"),
+            Self::Never => formatter.write_str("never"),
         }
     }
 }
@@ -189,8 +213,16 @@ pub struct Param {
 
 #[derive(Clone, Debug)]
 pub enum AssignTarget {
-    Name { name: String, binding: VarId },
+    Name {
+        name: String,
+        binding: VarId,
+    },
     Deref(Box<Expr>),
+    /// Member assignment such as `server.max_body = 4096`.
+    Member {
+        object: Box<Expr>,
+        name: String,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -211,6 +243,13 @@ pub enum Stmt {
     },
     Expr(Expr),
     Return(Option<Expr>, Span),
+    Import {
+        module: String,
+        names: Vec<(String, Option<String>)>,
+        span: Span,
+        /// Filled by semantic analysis: local binding id for each imported value.
+        bindings: Vec<(String, VarId)>,
+    },
     If {
         branches: Vec<(Expr, Vec<Stmt>)>,
         otherwise: Option<Vec<Stmt>>,
@@ -286,6 +325,20 @@ pub enum ExprKind {
         value: Box<Expr>,
     },
     Call {
+        name: String,
+        args: Vec<Expr>,
+    },
+    /// A plain argument or `name=value` keyword argument; `name` is `None` for positional.
+    Arg {
+        name: Option<String>,
+        value: Box<Expr>,
+    },
+    Member {
+        object: Box<Expr>,
+        name: String,
+    },
+    MethodCall {
+        object: Box<Expr>,
         name: String,
         args: Vec<Expr>,
     },

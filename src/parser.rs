@@ -11,20 +11,39 @@ pub fn parse(source: &str) -> Result<Program, String> {
 struct Parser {
     tokens: Vec<Token>,
     pos: usize,
+    /// `from sylva.http import Response as R` style aliases: local name -> canonical
+    /// HTTP type name. Aliases are scoped to the whole file and must be declared
+    /// before the first use (imports are written at the top of a Sylva program).
+    http_type_aliases: Vec<(String, String)>,
 }
 
 impl Parser {
-    fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, pos: 0 }
+    pub(crate) fn new(tokens: Vec<Token>) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            http_type_aliases: Vec::new(),
+        }
     }
 
-    fn parse_program(mut self) -> Result<Program, String> {
+    fn resolve_http_type_name(&self, name: &str) -> String {
+        for (local, canonical) in &self.http_type_aliases {
+            if local == name {
+                return canonical.clone();
+            }
+        }
+        name.to_string()
+    }
+
+    pub(crate) fn parse_program(mut self) -> Result<Program, String> {
         let mut functions = Vec::new();
         let mut statements = Vec::new();
         self.skip_newlines();
         while !self.is_eof() {
             if self.at_name("def") {
                 functions.push(self.parse_function()?);
+            } else if self.at_name("import") || self.at_name("from") {
+                statements.push(self.parse_import()?);
             } else {
                 statements.push(self.parse_statement()?);
             }
@@ -92,9 +111,48 @@ impl Parser {
                 inner: Box::new(inner),
             });
         }
+        if self.at_name("Task")
+            && matches!(self.peek_kind(1), Some(TokenKind::Symbol(s)) if s == "[")
+        {
+            let span = self.advance().span;
+            self.expect_symbol("[")?;
+            let inner = self.parse_type()?;
+            self.expect_symbol("]")?;
+            if inner.is_reference() {
+                return Err(self.error_at(
+                    span,
+                    format!("Task 的结果类型必须是可存储的值类型，不能是引用 {inner}"),
+                ));
+            }
+            return Ok(Type::Task {
+                inner: Box::new(inner),
+            });
+        }
         let (name, span) = self.take_name("类型名")?;
         if name == "Tensor" {
             return self.parse_tensor_type(span);
+        }
+        let name = self.resolve_http_type_name(&name);
+        match name.as_str() {
+            // HTTP handle types are always recognised by the parser; semantic
+            // analysis verifies that the corresponding `sylva.http` import is in scope.
+            "Request" => return Ok(Type::Request),
+            "Response" => return Ok(Type::Response),
+            "Server" => return Ok(Type::Server),
+            _ => {}
+        }
+        if self.consume_symbol(".") {
+            // Module-qualified type: `http.Request`, `http.Response`, `http.Server`.
+            let (member, member_span) = self.take_name("类型名")?;
+            return match member.as_str() {
+                "Request" => Ok(Type::Request),
+                "Response" => Ok(Type::Response),
+                "Server" => Ok(Type::Server),
+                other => Err(self.error_at(
+                    member_span,
+                    format!("模块 `{name}` 没有可作为类型使用的成员 `{other}`"),
+                )),
+            };
         }
         Type::from_name(&name).ok_or_else(|| self.error_at(span, format!("未知类型 `{name}`")))
     }
@@ -173,6 +231,11 @@ impl Parser {
         let mut body = Vec::new();
         self.skip_newlines();
         while !self.at_kind(|k| matches!(k, TokenKind::Dedent | TokenKind::Eof)) {
+            if self.at_name("import") || self.at_name("from") {
+                return Err(self.error(
+                    "`import`/`from ... import` 只能写在文件顶层的模块导入区，不能出现在函数或控制流代码块内",
+                ));
+            }
             body.push(self.parse_statement()?);
             self.skip_newlines();
         }
@@ -184,6 +247,9 @@ impl Parser {
     }
 
     fn parse_statement(&mut self) -> Result<Stmt, String> {
+        if self.at_name("import") || self.at_name("from") {
+            return self.parse_import();
+        }
         if self.at_name("let") {
             return self.parse_let();
         }
@@ -249,8 +315,150 @@ impl Parser {
                     span,
                 });
             }
+            // Member assignment: `name.member = value`.
+            if matches!(self.peek_kind(1), Some(TokenKind::Symbol(s)) if s == ".")
+                && matches!(self.peek_kind(2), Some(TokenKind::Name(_)))
+                && matches!(self.peek_kind(3), Some(TokenKind::Symbol(op)) if is_assignment(op))
+            {
+                let name = name.clone();
+                let span = self.current().span;
+                self.advance();
+                self.advance();
+                let member = match self.advance().kind {
+                    TokenKind::Name(member) => member,
+                    _ => unreachable!(),
+                };
+                let op = match self.advance().kind {
+                    TokenKind::Symbol(op) => op,
+                    _ => unreachable!(),
+                };
+                let value = self.parse_expression(0)?;
+                let object = Expr::new(ExprKind::Name(name), span);
+                return Ok(Stmt::Assign {
+                    target: AssignTarget::Member {
+                        object: Box::new(object),
+                        name: member,
+                    },
+                    op,
+                    value,
+                    span,
+                });
+            }
         }
         Ok(Stmt::Expr(self.parse_expression(0)?))
+    }
+
+    fn parse_import(&mut self) -> Result<Stmt, String> {
+        let next_is_newline = |parser: &Parser| {
+            parser.at_kind(|k| matches!(k, TokenKind::Newline | TokenKind::Dedent | TokenKind::Eof))
+        };
+        if self.at_name("import") {
+            let span = self.advance().span;
+            let module = self.parse_module_path()?;
+            let mut names = Vec::new();
+            if self.at_name("as") && !next_is_newline(self) {
+                self.advance();
+                let (alias, _) = self.take_binding_name("模块别名")?;
+                // Marker prefix distinguishes `import m as a` from `from m import m`.
+                names.push((format!("import:{module}"), Some(alias)));
+            }
+            return Ok(Stmt::Import {
+                module,
+                names,
+                span,
+                bindings: Vec::new(),
+            });
+        }
+        let span = self.expect_name("from")?.span;
+        let module = self.parse_module_path()?;
+        self.expect_name("import")?;
+        let mut names = Vec::new();
+        loop {
+            let (name, _) = self.take_name("要导入的名称")?;
+            let alias = if self.at_name("as") && !next_is_newline(self) {
+                self.advance();
+                Some(self.take_binding_name("导入别名")?.0)
+            } else {
+                None
+            };
+            if let Some(alias_name) = &alias {
+                if module == "sylva.http"
+                    && matches!(name.as_str(), "Request" | "Response" | "Server")
+                {
+                    self.http_type_aliases
+                        .push((alias_name.clone(), name.clone()));
+                }
+            }
+            names.push((name, alias));
+            if !self.consume_symbol(",") {
+                break;
+            }
+            if next_is_newline(self) {
+                break;
+            }
+        }
+        Ok(Stmt::Import {
+            module,
+            names,
+            span,
+            bindings: Vec::new(),
+        })
+    }
+    fn parse_module_path(&mut self) -> Result<String, String> {
+        let (mut path, _) = self.take_name("模块名")?;
+        while self.at_symbol(".") && matches!(self.peek_kind(1), Some(TokenKind::Name(_))) {
+            self.advance();
+            let (part, _) = self.take_name("模块名")?;
+            path.push('.');
+            path.push_str(&part);
+        }
+        Ok(path)
+    }
+
+    /// Parses an argument list; the opening `(` has already been consumed and
+    /// the closing `)` is consumed here.
+    fn parse_arguments(&mut self) -> Result<Vec<Expr>, String> {
+        let mut args = Vec::new();
+        if !self.at_symbol(")") {
+            loop {
+                if let TokenKind::Name(name) = &self.current().kind {
+                    if matches!(self.peek_kind(1), Some(TokenKind::Symbol(op)) if op == "=") {
+                        let name = name.clone();
+                        let span = self.current().span;
+                        self.advance();
+                        self.advance();
+                        let value = self.parse_expression(0)?;
+                        args.push(Expr::new(
+                            ExprKind::Arg {
+                                name: Some(name),
+                                value: Box::new(value),
+                            },
+                            span,
+                        ));
+                        if self.consume_symbol(",") {
+                            if self.at_symbol(")") {
+                                break;
+                            }
+                            continue;
+                        }
+                        break;
+                    }
+                }
+                // Positional arguments stay plain expressions so existing
+                // builtin/codegen paths keep treating `args[i]` directly;
+                // only `name=value` arguments are wrapped.
+                let value = self.parse_expression(0)?;
+                args.push(value);
+                if !self.consume_symbol(",") {
+                    break;
+                }
+                if self.at_symbol(")") {
+                    break;
+                }
+            }
+        }
+        self.expect_symbol(")")?;
+        Ok(args)
     }
 
     fn parse_let(&mut self) -> Result<Stmt, String> {
@@ -353,16 +561,26 @@ impl Parser {
         })
     }
 
-    fn parse_expression(&mut self, min_precedence: u8) -> Result<Expr, String> {
+    pub(crate) fn parse_expression(&mut self, min_precedence: u8) -> Result<Expr, String> {
         let mut left = self.parse_prefix()?;
         loop {
             if !self.at_symbol(".") {
                 break;
             }
             let dot_span = self.current().span;
-            if matches!(self.peek_kind(1), Some(TokenKind::Name(name)) if name == "T") {
-                self.advance();
-                self.advance();
+            self.advance();
+            let (member, _) = self.take_name("成员名")?;
+            if self.consume_symbol("(") {
+                let args = self.parse_arguments()?;
+                left = Expr::new(
+                    ExprKind::MethodCall {
+                        object: Box::new(left),
+                        name: member,
+                        args,
+                    },
+                    dot_span,
+                );
+            } else if member == "T" {
                 left = Expr::new(
                     ExprKind::Transpose {
                         value: Box::new(left),
@@ -370,7 +588,13 @@ impl Parser {
                     dot_span,
                 );
             } else {
-                return Err(self.error("v0.2 仅支持 `.T` 后缀转置"));
+                left = Expr::new(
+                    ExprKind::Member {
+                        object: Box::new(left),
+                        name: member,
+                    },
+                    dot_span,
+                );
             }
         }
         while let Some((op, precedence)) = self.current_binary_op() {
@@ -451,17 +675,9 @@ impl Parser {
             TokenKind::Name(name) if name == "true" => Ok(Expr::new(ExprKind::Bool(true), span)),
             TokenKind::Name(name) if name == "false" => Ok(Expr::new(ExprKind::Bool(false), span)),
             TokenKind::Name(name) => {
+                let name = self.resolve_http_type_name(&name);
                 if self.consume_symbol("(") {
-                    let mut args = Vec::new();
-                    if !self.at_symbol(")") {
-                        loop {
-                            args.push(self.parse_expression(0)?);
-                            if !self.consume_symbol(",") {
-                                break;
-                            }
-                        }
-                    }
-                    self.expect_symbol(")")?;
+                    let args = self.parse_arguments()?;
                     Ok(Expr::new(ExprKind::Call { name, args }, span))
                 } else {
                     Ok(Expr::new(ExprKind::Name(name), span))
@@ -731,6 +947,8 @@ fn is_keyword(name: &str) -> bool {
             | "as"
             | "unsafe"
             | "own"
+            | "await"
+            | "async"
     )
 }
 
@@ -748,6 +966,14 @@ fn shift_expr_spans(expr: &mut Expr, base_line: usize, base_column: usize) {
         | ExprKind::Ref { value, .. }
         | ExprKind::Deref { value }
         | ExprKind::Transpose { value } => shift_expr_spans(value, base_line, base_column),
+        ExprKind::Arg { value, .. } => shift_expr_spans(value, base_line, base_column),
+        ExprKind::Member { object, .. } => shift_expr_spans(object, base_line, base_column),
+        ExprKind::MethodCall { object, args, .. } => {
+            shift_expr_spans(object, base_line, base_column);
+            for arg in args {
+                shift_expr_spans(arg, base_line, base_column);
+            }
+        }
         ExprKind::TensorLiteral(items) => {
             for item in items {
                 shift_expr_spans(item, base_line, base_column);

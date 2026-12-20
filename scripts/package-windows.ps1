@@ -239,11 +239,107 @@ if (-not $SkipSmokeTest) {
         if (-not (Test-Path -LiteralPath $mathExe -PathType Leaf)) { throw '独立包 Tensor 数学示例未生成 .exe' }
         $mathPdb = [IO.Path]::ChangeExtension($mathExe, '.pdb')
         if (-not (Test-Path -LiteralPath $mathPdb -PathType Leaf)) { throw '独立包 Tensor 数学示例未生成 .pdb' }
+        # v0.3 cooperative tasks: run the task demo from the unpacked package.
+        $tasksSource = Join-Path $extracted 'examples\tasks_demo.syl'
+        if (-not (Test-Path -LiteralPath $tasksSource -PathType Leaf)) { throw '独立包缺少 examples\tasks_demo.syl' }
+        $tasksCheck = (& $portableCompiler check $tasksSource 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $tasksCheck -notmatch '检查通过') {
+            throw "独立包协程示例 check 验证失败：$tasksCheck"
+        }
+        $tasksExe = Join-Path $smokeDir '协程 演示.exe'
+        $tasksRun = (& $portableCompiler run $tasksSource -o $tasksExe 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $tasksRun -notmatch 'scaled_sum -> 20' -or $tasksRun -notmatch 'detached task finished: total=9' -or $tasksRun -notmatch 'first      -> alpha') {
+            throw "独立包协程示例 run 验证失败：$tasksRun"
+        }
+        if (-not (Test-Path -LiteralPath $tasksExe -PathType Leaf)) { throw '独立包协程示例未生成 .exe' }
+        $tasksPdb = [IO.Path]::ChangeExtension($tasksExe, '.pdb')
+        if (-not (Test-Path -LiteralPath $tasksPdb -PathType Leaf)) { throw '独立包协程示例未生成 .pdb' }
+        $tasksDirect = (& $tasksExe 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $tasksDirect -notmatch 'scaled_sum -> 20') {
+            throw "独立生成的协程程序直接运行失败：$tasksDirect"
+        }
+        # v0.3 sylva.http: build the real loopback server from the unpacked package
+        # and talk HTTP/1.1 to it over 127.0.0.1:8080 while PATH is restricted to
+        # system directories. TcpClient is provided by .NET in both PowerShell 5.1
+        # and 7, so no curl.exe or Node.js is required on PATH.
+        $httpSource = Join-Path $extracted 'examples\http_hello.syl'
+        if (-not (Test-Path -LiteralPath $httpSource -PathType Leaf)) { throw '独立包缺少 examples\http_hello.syl' }
+        $httpCheck = (& $portableCompiler check $httpSource 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $httpCheck -notmatch '检查通过') {
+            throw "独立包 HTTP 示例 check 验证失败：$httpCheck"
+        }
+        $httpExe = Join-Path $smokeDir 'HTTP 示例.exe'
+        $httpBuild = (& $portableCompiler build $httpSource -o $httpExe 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $httpExe -PathType Leaf)) {
+            throw "独立包 HTTP 示例 build 失败：$httpBuild"
+        }
+        $httpPdb = [IO.Path]::ChangeExtension($httpExe, '.pdb')
+        if (-not (Test-Path -LiteralPath $httpPdb -PathType Leaf)) { throw '独立包 HTTP 示例未生成 .pdb' }
+        function Invoke-PortableHttp([string]$rawRequest) {
+            $client = New-Object System.Net.Sockets.TcpClient
+            try {
+                $async = $client.BeginConnect('127.0.0.1', 8080, $null, $null)
+                if (-not $async.AsyncWaitHandle.WaitOne(1500)) { throw 'HTTP 示例未在 127.0.0.1:8080 监听' }
+                $client.EndConnect($async)
+                $stream = $client.GetStream()
+                $stream.ReadTimeout = 4000
+                $stream.WriteTimeout = 4000
+                $bytes = [Text.Encoding]::ASCII.GetBytes($rawRequest)
+                $stream.Write($bytes, 0, $bytes.Length)
+                $stream.Flush()
+                $buffer = New-Object byte[] 4096
+                $builder = New-Object Text.StringBuilder
+                while ($true) {
+                    $read = $stream.Read($buffer, 0, $buffer.Length)
+                    if ($read -le 0) { break }
+                    [void]$builder.Append([Text.Encoding]::UTF8.GetString($buffer, 0, $read))
+                }
+                return $builder.ToString()
+            } finally {
+                $client.Close()
+            }
+        }
+        $httpOutFile = Join-Path $smokeDir 'http_stdout.txt'
+        $httpErrFile = Join-Path $smokeDir 'http_stderr.txt'
+        $httpProcess = Start-Process -FilePath $httpExe -PassThru -WindowStyle Hidden -RedirectStandardOutput $httpOutFile -RedirectStandardError $httpErrFile
+        $httpVerified = $false
+        try {
+            $ready = $false
+            foreach ($attempt in 1..60) {
+                if ($httpProcess.HasExited) { break }
+                if ((Test-Path -LiteralPath $httpOutFile) -and ((Get-Content -LiteralPath $httpOutFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue) -match 'listening on http://127\.0\.0\.1:8080')) { $ready = $true; break }
+                Start-Sleep -Milliseconds 100
+            }
+            if (-not $ready) {
+                $startedErr = if (Test-Path -LiteralPath $httpErrFile) { Get-Content -LiteralPath $httpErrFile -Raw -Encoding UTF8 -ErrorAction SilentlyContinue } else { '' }
+                throw "HTTP 示例未就绪（exited=$($httpProcess.HasExited)）：$startedErr"
+            }
+            $rootResponse = Invoke-PortableHttp "GET / HTTP/1.1`r`nHost: 127.0.0.1`r`nConnection: close`r`n`r`n"
+            if ($rootResponse -notmatch '^HTTP/1\.1 200 OK' -or $rootResponse -notmatch 'Content-Type: text/plain; charset=utf-8' -or $rootResponse -notmatch 'Content-Length: 11' -or $rootResponse -notmatch "`r`n`r`nHello Sylva$") {
+                throw "HTTP GET / 响应不符合预期：$rootResponse"
+            }
+            $healthResponse = Invoke-PortableHttp "GET /health HTTP/1.1`r`nHost: 127.0.0.1`r`nConnection: close`r`n`r`n"
+            if ($healthResponse -notmatch '^HTTP/1\.1 200 OK' -or $healthResponse -notmatch 'X-Sylva-Health: ok' -or $healthResponse -notmatch "`r`n`r`nok$") {
+                throw "HTTP GET /health 响应不符合预期：$healthResponse"
+            }
+            $missingResponse = Invoke-PortableHttp "GET /missing HTTP/1.1`r`nHost: 127.0.0.1`r`nConnection: close`r`n`r`n"
+            if ($missingResponse -notmatch '^HTTP/1\.1 404 Not Found' -or $missingResponse -notmatch "`r`n`r`n404 Not Found`n?$") {
+                throw "HTTP GET /missing 响应不符合预期：$missingResponse"
+            }
+            $httpVerified = $true
+        } finally {
+            if (-not $httpProcess.HasExited) {
+                Stop-Process -Id $httpProcess.Id -Force -ErrorAction SilentlyContinue
+                $httpProcess.WaitForExit(3000) | Out-Null
+            }
+        }
         $unexpected = @(Get-ChildItem -LiteralPath $extracted -Recurse -File | Where-Object {
             $_.Name -eq 'Sylva_语言项目_PRD.docx' -or $_.FullName -match '\\\.git\\' -or $_.FullName -match '\\target\\'
         })
         if ($unexpected.Count -gt 0) { throw "发布包包含禁止内容：$($unexpected[0].FullName)" }
-        Write-Host "便携验证通过：纯 Windows PATH 环境下标量、Tensor Demo 与 Tensor 数学示例均可 check/run，已生成 exe 与 PDB。"
+        if ($httpVerified) {
+            Write-Host "便携验证通过：纯 Windows PATH 环境下标量、Tensor Demo、Tensor 数学、v0.3 协程示例均可 check/run，http_hello.syl 构建后真实回环 HTTP GET /、/health、/missing 返回预期状态，已生成 exe 与 PDB。"
+        }
     } finally {
         foreach ($name in $envNames) {
             if ($null -ne $savedEnv[$name]) {

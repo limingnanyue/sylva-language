@@ -1,0 +1,44 @@
+# Sylva v0.3 路由示例：GET/POST、查询串、请求头、请求体与响应头。
+# 运行：sylva run examples/http_routes.syl
+# 启动后可测试：
+#   curl -i http://127.0.0.1:8080/users?active=1
+#   curl -i -X POST -H "X-Trace: demo" -d "hello" http://127.0.0.1:8080/echo
+#   curl -i http://127.0.0.1:8080/hello/%E4%B8%96%E7%95%8C
+from sylva.http import Request, Response, server
+
+
+def users(req: Request) -> Response:
+    let filter = req.query
+    if filter == "":
+        return Response(status=200, body="filters: none").with_header("X-Route", "users")
+    return Response(status=200, body=f"filters: {filter}").with_header("X-Route", "users")
+
+
+def echo(req: Request) -> Response:
+    let trace = req.header("X-Trace")
+    let body = req.body
+    return Response(status=200, body=f"trace={trace}; body={body}")
+
+
+def hello_name(req: Request) -> Response:
+    return Response(status=200, body="你好，来自 Sylva 的 URI 解码路由")
+
+
+def health(req: Request) -> Response:
+    return Response(status=200, body="{\"status\":\"ok\"}")
+
+
+def shutdown(req: Request) -> Response:
+    server.shutdown()
+    return Response(status=200, body="server shutting down")
+
+
+server.max_body = 4096
+server.timeout_ms = 3000
+
+server.route("GET", "/users", users)
+server.route("POST", "/echo", echo)
+server.route("GET", "/hello/世界", hello_name)
+server.route("GET", "/health", health)
+server.route("POST", "/shutdown", shutdown)
+server.listen("127.0.0.1:8080")

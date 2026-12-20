@@ -1,6 +1,6 @@
-# Sylva 语言手册（v0.2.1）
+# Sylva 语言手册（v0.3）
 
-本文描述 Sylva v0.2.1 Tensor CPU 完整版实现的语言子集、类型规则、形状检查与借用检查模型。v0.1 的标量语言与语义继续保留；本文不把后续版本规划中的功能描述成已实现能力。
+本文描述 Sylva v0.3（首次测试预发布 `0.3.0-test.1`）实现的完整语言子集：v0.1 标量语言与借用检查、v0.2 Tensor CPU、v0.3 轻量协程与内置 `sylva.http` 服务库。本文不把后续版本规划中的功能描述成已实现能力。
 
 ## 1. 源文件与词法
 
@@ -8,7 +8,7 @@
 - 使用空格缩进表示代码块；制表符缩进会报告错误，同一块的缩进必须对齐。
 - 注释：`#` 到行尾为单行注释；`/* ... */` 为可嵌套的多行注释。
 - 标识符区分大小写，可包含 Unicode 字母、数字与下划线，不能以数字开头。绑定名不能使用保留关键字。
-- 保留关键字：`def`、`return`、`let`、`mut`、`for`、`while`、`if`、`elif`、`else`、`break`、`continue`、`in`、`range`、`true`、`false`、`and`、`or`、`not`、`match`、`struct`、`enum`、`import`、`from`、`as`、`unsafe`、`own`。其中当前实现只覆盖已加入语法的部分。
+- 保留关键字：`def`、`return`、`let`、`mut`、`for`、`while`、`if`、`elif`、`else`、`break`、`continue`、`in`、`range`、`true`、`false`、`and`、`or`、`not`、`match`、`struct`、`enum`、`import`、`from`、`as`、`unsafe`、`own`、`await`、`async`。其中 `import`、`from`、`as` 与 `await` 已用于 v0.3；其余仍为保留字。
 
 ### 字面量
 
@@ -39,6 +39,8 @@ let message = f"count={3 + 4}; literal={{brace}}"
 | `void` | 无返回值，仅用于函数返回类型 |
 | `&T`, `&mut T` | 共享/可变引用，当前仅支持一层引用 |
 | `Tensor[dtype, shape]` | v0.2 原生 CPU Tensor，dtype 为 `f32` 或 `f64`，shape 可为静态、符号或 `*` 动态形状 |
+| `Task[T]` | v0.3 协程任务句柄，`T` 为任务结果类型（可为 `void`；不能是引用）；由 `spawn(...)` 产生 |
+| `Request`、`Response`、`Server` | v0.3 `sylva.http` 句柄类型；需先导入 `sylva.http`（见第 7 节），`server` 为服务器单例 |
 
 ### 推断与函数默认类型
 
@@ -46,7 +48,8 @@ let message = f"count={3 + 4}; literal={{brace}}"
 - `let mut name = expr` 被接受；当前所有非引用局部变量都可重新赋值，`mut` 目前不改变绑定可变性。
 - 未标注的函数参数默认是 `i64`；未标注的返回值默认是 `i64`。无返回值函数应显式写 `-> void`。
 - 非 `void` 函数必须在所有路径上显式返回；否则编译失败。
-- `print` 以及 `zeros`、`ones`、`full`、`reshape`、`sum`、`mean`、`relu`、`silu`、`softmax` 是内置函数，不能重定义。`range` 只在 `for ... in range(...)` 中使用。
+- `print`、Tensor 创建/算子内建是内置函数，不能重定义；v0.3 另有协程内建 `spawn`、`await`、`raise`、`sleep_ms`、`yield_now` 与 `sylva.http` 的导入绑定。`range` 只在 `for ... in range(...)` 中使用。
+- `def` 定义的函数默认参数与返回类型为 `i64`；无返回值函数需写 `-> void`。v0.3 的处理器写法为 `def name(req: Request) -> Response`。
 
 ### 数值字面量与提升
 
@@ -97,14 +100,15 @@ while countdown > 0:
 
 ### 求值顺序
 
-默认 Rust 后端按源码从左到右求值函数调用参数、`print` 参数、f-string 插值与二元操作数。可选 C11 后端沿用宿主编译器对 C 函数实参/二元操作数的求值顺序；涉及同一变量副作用且依赖顺序的表达式应使用默认 Rust 后端。
+默认 Rust 后端按源码从左到右求值函数调用参数、`print` 参数、f-string 插值与二元操作数：每个 `print` 实参与 f-string 插值先依次求值并绑定，再统一格式化，因此其中的函数调用、`await` 等副作用严格按书写顺序发生（v0.3.0-test.1 中 f-string 内多个 `await` 曾被 `format!` 惰性求值重排，已在正式版前修复）。对张量变量先显示再在后续实参中经 `&mut` 修改时，显示值取修改前的快照。可选 C11 后端沿用宿主编译器对 C 函数实参/二元操作数的求值顺序；涉及同一变量副作用且依赖顺序的表达式应使用默认 Rust 后端。
 
 ## 4. 字符串与输出
 
-- `print(value1, value2, ...)` 用空格分隔参数并换行；无参数时输出空行。
+- `print(value1, value2, ...)` 用空格分隔参数并换行；无参数时输出空行。可打印整数、浮点、布尔、`string`、`Tensor` 与这些值的 f-string 插值；`void`、`never`、引用以及 `Task[T]`、`Request`、`Response`、`server` 句柄在编译期报错并提示可用字段（任务句柄请先 `await(task)`；`server` 可打印其属性）。
 - `print(f"...")` 会直接展开 f-string；f-string 也可作为 `string` 表达式赋给变量、返回或传递。
 - 字符串变量在赋值、传参、打印和比较时按值语义复制（Rust 后端使用克隆；C 后端使用只读 `const char *` 指针）。
 - 当前版本不支持字符串拼接运算符 `+`，可使用 f-string 构造新字符串。
+- 内置 HTTP 框架错误页文本以 `\n` 结尾（例如 `404 Not Found\n`），`print` 输出时按宿主换行显示；正常处理器返回的 `Response(body=...)` 保留调用方给出的字节。
 
 ## 5. 区域内存与借用检查
 
@@ -267,6 +271,140 @@ tensor<f32, (2, 2)>
 - 默认 Rust 后端在 Windows 使用 `no_std + alloc` 的连续 row-major `SvTensor` 运行时，在 Linux 使用同源 `std` 运行时；不可变数据缓冲与形状元数据按 `Rc` 共享，不引入第三方 crate。
 - 可选 C11 后端仅在纯标量程序上可用；含 Tensor 或 `set_seed` 的 `--emit-c` 或 `--cc` 构建返回“仅支持默认 Rust 后端”的明确诊断。
 
-## 7. 当前未实现
+## 7. 模块导入（v0.3）
 
-v0.2.1 完整版已实现基础 Tensor CPU 运算、显式 dtype 转换、一维点积、可复现随机初始化与基础数学/激活函数；当前尚未实现：整数/布尔/复数 Tensor、稀疏张量、复杂索引切片与视图别名、高维轴操作、三维及以上批量矩阵乘、GPU/NPU（`@cuda`/`@vulkan`/`@npu`）、`backward` 自动微分、算子融合、MLIR/LLVM 内建后端、Wasm、GUI、HTTP、数据库、FFI、异步/协程、包管理器、LSP、调试器与内置测试框架。模块导入、`struct`/`enum`/`match`、泛型、trait、闭包、`own`、`unsafe` 与手工内存管理同样尚未实现。编译器仍由 Rust 引导编写，后续版本将逐步替换为 Sylva 自举编译器与 LLVM/MLIR 后端。
+```sylva
+import sylva.http                         # 让 Request/Response/Server 类型名可用
+import sylva.http as http                 # 模块别名：http.Request、http.Response(...)、http.server.route(...)
+from sylva.http import Request, Response, Server, server
+from sylva.http import Response as R       # 类型或 server 别名
+```
+
+- 模块名固定为 `sylva.http`；v0.3 仅提供这一个编译器内置模块，不读取磁盘模块或第三方包。未知模块、未知导出、重复导入/别名冲突在编译期报错。
+- `import` / `from ... import ...` 只能出现在文件顶层（函数、分支、循环体内导入报错）。导入可以写在 `def` 之前或之后；`sylva.http` 的名称在函数签名、处理器与顶层语句中按模块范围可见。
+- `Request`、`Response`、`Server` 是 `sylva.http` 的句柄类型；未导入时在签名中使用会报“未知类型”并提示导入。`Request` 只能由服务器根据连接构造，用户代码不能调用 `Request(...)`；`Server` 不能实例化，使用导入的 `server` 单例。
+- `server` 是零大小服务器对象，`from sylva.http import server` 或 `import sylva.http as http` 后的 `http.server` 都可访问；可起别名（`server as srv`），但不作为普通变量存储（`let s = server` 会报未定义）。`http.Response(...)` / `http.Response` 注解同理按模块别名解析。
+- 模块别名（`http`）本身不是值，不能单独打印或传参；它只用于成员访问。
+- 同一模块别名不能被第二条 `import sylva.http as ...` 重复声明，也不能与类型名、`server` 单例或另一别名重名；导入后的模块别名与 `server` 单例对全文件生效，之后不能用 `let`/赋值重新绑定同名变量（编译期报“已被导入的模块别名/服务器单例占用”）。
+- `Task`、`Request`、`Response`、`server` 句柄值没有文本表示：`print(task)`、`print(req)`、`print(resp)`、`print(server)` 及对应 f-string 插值在 `check` 阶段报错并提示可打印的字段（如 `await(task)`、`req.method`、`resp.status`、`server.routes`）。`server` 是零大小单例，不能被借用（`&server`、`&mut server`、`&Server` 形参传 `&server` 均给出“不能借用 server 单例”的诊断）。
+- 响应值遵循值语义：读取 `Response`/`Request`/`Task` 变量得到共享句柄的克隆；`resp.with_header(name, value)` 借用原值并返回带新头的新 `Response`，原 `Response` 不变、仍可继续使用；`resp.set_header(name, value)` 原地修改该变量。
+
+## 8. 协程任务（v0.3）
+
+v0.3 提供单线程、协作式的轻量任务，不引入线程、抢占或第三方运行时。Windows 上基于 `kernel32` fiber（`CreateFiber`/`SwitchToFiber`），在既有 `no_std + alloc` 生成程序内运行；Linux 上使用 `ucontext` 协程。两者共用同一份调度器源码（`src/task_runtime.rs`）。
+
+### 8.1 内建语法与语义
+
+| 内建 | 签名 | 说明 |
+| --- | --- | --- |
+| `spawn(expr)` | `spawn(T) -> Task[T]` | 创建任务并入队；`expr` 通常是函数调用。任务在当前任务/主程序下一次让出调度时开始执行；`expr` 为 `void` 时得到 `Task[void]` |
+| `await(task)` | `await(Task[T]) -> T` | 挂起当前任务直到目标任务完成并取回结果；任务失败时把失败传播给等待者（顶层 `await` 失败则进程以状态码 1 退出）。结果是按值移动的一次性值；`T` 为 `void` 时可用于 `await(task)` 语句或 void 函数中的 `return await(task)` |
+| `raise(message)` | `raise(string) -> never` | 让当前任务失败；在顶层或非任务位置调用时输出 `Sylva task runtime error: ...` 并以状态码 1 退出。`never` 类型可用于返回函数的最后一条语句 |
+| `sleep_ms(ms)` | `sleep_ms(i64) -> void` | 至少等待 `ms` 毫秒；在任务内为协作等待（其他就绪任务继续运行），顶层调用则阻塞线程。负数在运行期报错 |
+| `yield_now()` | `yield_now() -> void` | 把当前任务放到就绪队列末尾，让出给其他任务；在顶层调用无效果 |
+
+- `Task[T]` 是任务句柄类型，可作为变量、参数或函数返回值（`def f(...) -> Task[i64]`）；结果类型不能是引用。`spawn`/`await`/`raise`/`sleep_ms`/`yield_now` 是内建函数，不能重定义；`await` 同时是保留关键字，不能作函数名。
+- 任务结果按值移动：第一次成功 `await` 后结果槽为空，再次 `await` 同一句柄会得到“任务结果已经被取走，不能重复 await”的错误。因此一次性等待应直接 `await(task)`；若把 `await(task)` 写在 `while` 条件等会被重复求值的位置，结果为 `true` 时下一轮条件求值必然失败（与 Python 生成器/一次性 future 类似，语言不做隐式缓存）。需要重复观察状态时请等待任务完成后把结果存入普通变量。
+- 任务句柄可作参数、返回值或存入变量；读取 `Task[T]` 变量（包括传给函数、放进 `spawn(...)` 表达式）按共享句柄克隆，多个子任务可持有同一句柄；但共享的结果只能被成功取走一次。
+- 失败的传播：任务内 `raise(msg)` 或子任务 `await` 失败会把当前任务标记为失败并记录消息；正在 `await` 它的任务被唤醒后会收到该消息并同样失败，形成链式传播；顶层 `await` 失败立即向标准错误打印 `Sylva task runtime error: 等待任务失败：<原因>` 并以状态码 1 退出。
+- 任务句柄可以被丢弃（例如 `let _t = spawn(work())`）：任务仍留在调度器中运行，主程序在到达顶层末尾（或 `server.listen` 正常停止）后排空调度器。未被 `await` 的失败任务在程序结束时由调度器报告 `Sylva task runtime error: 任务 #N 失败：<原因>` 并以状态码 1 退出。
+- 求值时机与捕获：`spawn(expr)` 创建任务时只创建协程上下文并入队；`expr` 在任务首次被调度时求值（对直接函数调用 `spawn(f(a))`，实参在任务启动时求值）。任务按值捕获 `expr` 中引用的局部变量：标量（整数、浮点、布尔）按值复制；引用计数类型的值（`string`、`Tensor`、`Task[T]`、`Response`、`Request`）在 `spawn` 执行时克隆到一个任务私有的快照，调用方原变量保持不变并可继续使用（之后修改原变量不会影响任务内快照，反之亦然）。若 `expr` 使用 `await(other)`，被等待的任务句柄同样被克隆并共享同一结果。
+- 任务中可正常使用所有标量与 Tensor 运算、函数调用、`print` 与 `sylva.http` API。调度是单线程的：任务只在 `await`、`sleep_ms`、`yield_now` 及内部 I/O 轮询暂停点让出控制权，因此不存在数据竞争。
+
+### 8.2 借用与任务边界
+
+- 任务只能按值捕获；禁止把引用带入任务表达式：`spawn(&x)`、`spawn(&mut x)`、`spawn(*r)`、`spawn(r)`（`r` 为引用变量）、`spawn(inc(&mut x))` 以及在 `spawn(...)` 表达式内读取被捕获的引用变量，都会在借用分析阶段报“任务边界只能按值捕获”。
+- 任务返回类型不能为引用；普通引用规则不变（共享/可变引用、NLL 活跃性、重借用、函数引用参数）。
+
+### 8.3 调度模型
+
+- 每个任务有独立上下文（Windows fiber 栈 / Linux `ucontext` 栈，1 MiB），调度器槽位 0 保留给主上下文。就绪队列为 FIFO；`sv_task_run_round` 每轮只恢复本轮开始时已就绪的任务各一次，新 `spawn` 或重新入队的任务留到下一轮，避免一个忙循环任务饿死 I/O。
+- 主程序顶层 `await(task)` 在等待期间主动驱动调度器；若当前没有就绪任务（目标任务在 `sleep_ms` 或 I/O 等待中），主上下文短暂睡眠后继续轮询，不会误报“没有可运行的任务”。
+- 任务内也可以调用需要驱动调度器的阻塞式 API，例如 `spawn(server.listen(...))`：嵌套的调度轮次把驱动者上下文压入栈，任务让出时总是返回到栈顶驱动者；`server.listen` 的内部 accept 轮询不会丢失外层 `await` 的控制权。
+- 协程上下文在任务结束（或主程序结束时的清理阶段）释放；没有跨进程任务恢复或持久化队列。
+
+## 9. `sylva.http` 服务库（v0.3）
+
+### 9.1 服务器对象
+
+```sylva
+from sylva.http import Request, Response, server
+
+def index(req: Request) -> Response:
+    return Response(status=200, body="Hello Sylva")
+
+def health(req: Request) -> Response:
+    let resp = Response(status=200, body="ok")
+    return resp.with_header("X-Engine", "sylva-http")
+
+server.max_body = 65536          # 1..=16777216，默认 65536 字节
+server.timeout_ms = 5000         # 1..=600000，默认 5000 毫秒
+server.keepalive = true          # 默认 true
+server.route("GET", "/", index)
+server.route("GET", "/health", health)
+server.listen("127.0.0.1:8080")
+```
+
+| 成员 | 类型 | 说明 |
+| --- | --- | --- |
+| `server.route(method, path, handler)` | `void` | 注册静态路由。`method` 字符串须为 `GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS` 之一；`path` 必须以 `/` 开头且不含 `?`、`#`、空格；`handler` 必须是已定义函数名，签名恰为 `(Request) -> Response`。同一方法+路径重复注册在编译期报错（字面量）或运行期报错（变量），`GET` 路由自动支持 `HEAD` |
+| `server.listen(address)` | `void` | 在 IPv4 地址（`127.0.0.1:8080` 或 `localhost:8080`，允许 `0.0.0.0`）阻塞服务直到 `server.shutdown()` 被调用；成功启动时打印 `Sylva HTTP server listening on http://<address>`，停止时打印 `Sylva HTTP server stopped (<address>)`。字面量地址在 `check` 阶段校验格式；运行期绑定失败（端口占用等）打印 `Sylva http runtime error: ...` 并以状态码 1 退出 |
+| `server.shutdown()` | `void` | 请求优雅停止：停止接受新连接，等待在途请求完成后返回 `listen`；在处理器内调用时，当前响应仍完整发送 |
+| `server.reset()` | `void` | 清空路由、恢复默认配置与关闭标志（测试/复用服务器） |
+| `server.debug_exchange(raw_request)` | `string` | 在内存中执行一次完整 HTTP 交换（解析→路由→处理器→序列化），返回原始响应文本（非 UTF-8 字节以 U+FFFD 有损显示）；不打开套接字，适合确定性测试 |
+| `server.routes` | `i64` | 当前已注册路由数量（只读） |
+| `server.max_body` | `i64` | 可赋值的最大请求体字节数（含 `Content-Length` 声明），默认 65536，范围 `1..=16777216`；赋值越界在运行期报错，字面量越界在编译期报错 |
+| `server.timeout_ms` | `i64` | 可赋值的请求读取超时（毫秒），默认 5000，范围 `1..=600000` |
+| `server.keepalive` | `bool` | 可赋值，是否允许 HTTP/1.1 持久连接，默认 `true` |
+| `server.shutdown` | `bool` | 只读，是否已请求停止 |
+
+- 配置属性只支持 `=` 简单赋值（`server.max_body += 1` 报错）；未知属性、只读属性赋值、错误类型均在编译期报错。
+- `listen` 是阻塞式事件循环：每个连接是一个协作任务，`listen` 所在上下文充当调度器；处理器内部可继续 `spawn`/`await`/`sleep_ms`，长期等待的处理器不会阻塞其他连接。最多同时跟踪 256 个连接，达到上限时暂停接受新连接。
+- 每个连接任务在独立子任务中运行处理器；处理器内 `raise(...)`、未捕获的失败 `await` 使该请求得到 `500 Internal Server Error`（`Connection: close`），错误详情以 `Sylva http runtime error: 路由 <METHOD> <path> 的处理器执行失败（返回 500，故障任务已隔离）：<原因>` 记录到标准错误，服务器与其他连接继续工作。
+
+### 9.2 Request 与 Response
+
+`Request`（由服务器构造，处理器参数）：
+
+| 成员 | 类型 | 说明 |
+| --- | --- | --- |
+| `req.method` | `string` | 大写请求方法，如 `"GET"` |
+| `req.path` | `string` | 请求路径，查询串已分离，百分号转义已解码为 UTF-8 |
+| `req.query` | `string` | `?` 之后的原始查询串（不含 `?`），无查询串时为空字符串 |
+| `req.version` | `string` | `"HTTP/1.1"` 或 `"HTTP/1.0"` |
+| `req.target` | `string` | 原始请求目标（含查询串） |
+| `req.peer` | `string` | 对端地址（`ip:port`；内存交换为 `memory`） |
+| `req.body` | `string` | 请求体按 UTF-8 有损解码为字符串（空体为 `""`） |
+| `req.body_hex` | `string` | 请求体原始字节的小写十六进制串（二进制安全） |
+| `req.body_len` | `i64` | 请求体字节数 |
+| `req.header(name)` / `req.get_header(name)` | `string` | 大小写不敏感读取请求头；多个同名头以 `", "` 连接，不存在返回 `""` |
+
+`Response`：
+
+| 成员 | 类型 | 说明 |
+| --- | --- | --- |
+| `Response(status=200, body="text")` | `Response` | `status` 为最终响应的整数状态码 `200..=999`（常见注册状态码映射到标准原因短语，其余为 `Unknown`；`1xx` 是临时响应，处理器返回时按无效响应记为 `500`）；`body` 为 UTF-8 文本，空字符串返回空体。位置参数 `Response(200, "text")` 等价 |
+| `Response(status=200, body_hex="00ff")` | `Response` | 与 `body` 二选一：`body_hex` 为偶数长度十六进制串（大小写均可），生成原始二进制响应体；奇数长度或非法字符在运行期报错。`Response` 暂不支持 `headers=` 关键字参数（编译期报错） |
+| `resp.status` / `resp.body` / `resp.body_hex` / `resp.body_len` | `i64`/`string`/`string`/`i64` | 只读访问器（`body` 为有损 UTF-8；二进制用 `body_hex`/`body_len`） |
+| `resp.header(name)` | `string` | 读取已设置的响应头（大小写不敏感，未设置返回 `""`） |
+| `resp.set_header(name, value)` | `void` | 原地设置/覆盖响应头（名称大小写不敏感地匹配已有头，同名单值覆盖；要发送多个 `Set-Cookie` 等重复头目前不支持，每个名称只保留最后设置的值）；名称必须是 HTTP token，值不能含 CR/LF/NUL 等控制字符，否则运行期报错并使该请求返回 `500` |
+| `resp.with_header(name, value)` | `Response` | 借用原值并返回带该响应头的新 `Response`（原值不变，值语义），可链式调用 |
+
+框架错误页：`404`→`404 Not Found\n`、`405`→`405 Method Not Allowed\n`（带 `Allow` 头）、`408`、`413`、`431` 等由服务器自动生成的文本响应，统一为 `Content-Type: text/plain; charset=utf-8`、`Content-Length`、`Connection: close`。对 `HEAD` 请求，包括解析阶段拒绝（400/408/413/414/431/501/505）与序列化失败（500）在内的所有框架错误页都只发送头部与 `Content-Length`，不发送消息体（RFC 9110 §9.3.2）。
+
+### 9.3 HTTP/1.1 行为与限制
+
+- 支持方法：`GET`、`POST`、`PUT`、`DELETE`、`PATCH`、`HEAD`、`OPTIONS`；其他大写方法返回 `501 Not Implemented`；未知路径 `404`；路径存在但方法不匹配 `405` 并带 `Allow` 头（列出该路径已注册的方法，`GET` 自动附带 `HEAD`）。`HEAD` 命中 `GET` 路由时不发送响应体，保留 `Content-Length`。
+- 请求目标必须以 `/` 开头；查询串不参与路由匹配；静态路由按解码后的路径精确匹配。百分号转义无效、解码出控制字符或非 UTF-8 返回 `400`。
+- 请求头：`HTTP/1.1` 必须带 `Host`；头名必须是 token（冒号前空白会 `400`）；值不能含控制字符；同名 `Content-Length` 值不一致 `400`；单个无效 `Content-Length` `400`。`Transfer-Encoding`（含 `chunked`）返回 `501`；仅支持 `HTTP/1.0` 与 `HTTP/1.1`（其它 `HTTP/x` 返回 `505`）。`Expect: 100-continue` 在读取请求体前发送 `HTTP/1.1 100 Continue`。
+- 上限：请求行 ≤ 4096 字节（超限 `414`）；单个请求头行 ≤ 8192 字节、请求头数量 ≤ 100、请求头块总计 ≤ 32 KiB（超限 `431`）；请求体按 `server.max_body`（硬上限 16 MiB）拒绝为 `413`，并在读取请求体前检查 `Content-Length`。
+- `server.debug_exchange(raw)` 面向确定性的内存测试：输入缓冲区耗尽即视为 EOF，因此只有一次请求的 keep-alive 响应会立即返回而不会等待 `server.timeout_ms`；同一字符串里用 `Connection: keep-alive` 分隔的多个流水线请求会依次得到响应，空字符串输入返回空字符串并安静结束。调试交换仍会执行真实的解析/路由/处理器/序列化与上述错误诊断（诊断写到标准错误）。\n- 持久连接：HTTP/1.1 默认 `Connection: keep-alive`，客户端 `Connection: close` 或处理器/框架返回 `Connection: close` 时关闭；HTTP/1.0 仅在显式 `Connection: keep-alive` 且 `server.keepalive` 为真时保持。`server.keepalive = false` 时总在响应后关闭。`5xx` 响应关闭连接。响应中的 `Content-Length`、`Connection`、`Transfer-Encoding` 由运行时掌管，处理器设置的同名头被忽略；不实现分块响应编码。
+- 响应序列化：`HTTP/1.1 <status> <reason>\r\n`，保留用户头（`set_header`/`with_header`），若响应体非空且未设置 `Content-Type` 则补 `text/plain; charset=utf-8`，`Content-Length` 按字节数输出；`204`/`304` 不输出 `Content-Length` 与响应体（处理器给出的 `body` 被丢弃）。状态码超出 `200..=999`、处理器返回 `1xx` 临时状态码或非法响应头会产生运行期错误（记录 `Sylva http runtime error: 来自 <peer> 的响应无效（已改为返回 500）：…`）并改为 `500`、关闭连接。`100 Continue` 只由运行时在 `Expect: 100-continue` 且存在非空请求体时自动发送。
+- 超时：`server.timeout_ms` 是不完整请求头与不完整请求体各自的读取预算；超时后若尚未收到任何字节则安静关闭空闲连接，否则返回 `408 Request Timeout` 并记录诊断。发送响应单次预算 15 秒，客户端提前断开或发送中途断开均不导致服务器崩溃。
+- 套接字错误/端口占用等绑定失败在 `listen` 调用处以 `Sylva http runtime error: 无法监听 <地址>：<原因>` 报告并以状态码 1 退出；畸形/超限请求以 `Sylva http runtime error: 来自 <peer> 的请求被拒绝：<状态> <原因短语>（<细节>）` 记录到标准错误并返回对应 4xx/5xx 响应。所有长度计算使用 checked/饱和运算，不使用 `panic!`。
+- 平台：Windows 生成程序保持 `no_std + alloc`，通过 `raw-dylib` 链接系统 `ws2_32.dll`（Winsock `socket/bind/listen/accept/recv/send/WSAPoll` 等）并使用非阻塞套接字 + 轮询；Linux 生成程序使用宿主 `std::net` 非阻塞流，`listen` 的阻塞 `accept` 由辅助线程完成并把连接交给单线程协作调度器。不引入第三方 crate；不实现 TLS/HTTPS、HTTP/2、WebSocket、分块编码、反向代理或完整中间件生态。
+- C11 后端（`--emit-c` 或 `--cc`）对使用协程内建或 `sylva.http` 的程序返回“仅支持默认 Rust 后端”的明确编译错误，不生成 C 代码。
+
+## 10. 当前未实现
+
+v0.3 已实现基础 Tensor CPU 运算、显式 dtype 转换、一维点积、可复现随机初始化、基础数学/激活函数、轻量协程（`spawn`/`await`/`raise`/`sleep_ms`/`yield_now`）与内置 `sylva.http` HTTP/1.1 静态路由服务器；当前尚未实现：整数/布尔/复数 Tensor、稀疏张量、复杂索引切片与视图别名、高维轴操作、三维及以上批量矩阵乘、GPU/NPU（`@cuda`/`@vulkan`/`@npu`）、`backward` 自动微分、算子融合、MLIR/LLVM 内建后端、Wasm、GUI、数据库、FFI、通用包管理器、LSP、调试器与内置测试框架。TLS/HTTPS、HTTP/2、WebSocket、分块传输、路径参数模板、JSON 标准库、中间件与静态文件托管尚未实现。`struct`/`enum`/`match`、泛型、trait、闭包、`own`、`unsafe` 与手工内存管理同样尚未实现。除 `sylva.http` 外的模块导入（其它内置模块或磁盘模块）尚未实现。编译器仍由 Rust 引导编写，后续版本将逐步替换为 Sylva 自举编译器与 LLVM/MLIR 后端。
