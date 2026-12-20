@@ -207,6 +207,14 @@ unsafe fn sv_os_create(
         if ctx.is_null() {
             return core::ptr::null_mut();
         }
+        // `getcontext` initialises the floating-point save area pointer and
+        // other glibc-internal fields; `swapcontext` dereferences the former
+        // when restoring this context, so a zeroed context must be primed
+        // here before `makecontext` fills in the stack and entry registers.
+        if getcontext(ctx) != 0 {
+            alloc::alloc::dealloc(ctx as *mut u8, ctx_layout);
+            return core::ptr::null_mut();
+        }
         let stack_layout = match core::alloc::Layout::from_size_align(SV_TASK_STACK_SIZE, 16) {
             Ok(layout) => layout,
             Err(_) => {
