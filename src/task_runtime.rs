@@ -237,20 +237,22 @@ unsafe fn sv_os_create(
     }
 }
 
-/// Switches from the currently running context to `token`. On Linux the
-/// running context is saved into its own `SvUContext` slot, which is the main
-/// context when the main thread drives the scheduler or the driving task's
-/// context when a task runs a nested scheduling round.
-unsafe fn sv_os_resume(token: SvToken) {
+/// Switches from the currently running context to `token`. `from` is the token
+/// of the context that is executing this call (it must be captured by the
+/// caller *before* `sched.running` is updated to the target task). On Linux
+/// each context has its own `SvUContext` slot: the main context for the OS
+/// main thread, or the task's context when a task drives a nested round.
+unsafe fn sv_os_resume(from: SvToken, token: SvToken) {
     #[cfg(windows)]
     {
+        let _ = from;
         SwitchToFiber(token);
     }
     #[cfg(not(windows))]
     {
-        let from = sv_token_ctx(sv_sched_cell().borrow().running);
-        let to = sv_token_ctx(token);
-        swapcontext(from, to);
+        let from_ctx = sv_token_ctx(from);
+        let to_ctx = sv_token_ctx(token);
+        swapcontext(from_ctx, to_ctx);
     }
 }
 
@@ -524,7 +526,7 @@ pub(crate) fn sv_task_run_one() -> bool {
         sched.running = handle;
         caller
     };
-    unsafe { sv_os_resume(handle) };
+    unsafe { sv_os_resume(caller_running, handle) };
     let finished = {
         let sched = sv_task_rt_state();
         sched.drivers.pop();
