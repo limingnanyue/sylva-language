@@ -7,7 +7,7 @@
 - 版本：`0.2.1`；源码已完成 40 项自动化测试（6 项单元/代码生成、16 项编译器/CLI、18 项 Tensor CLI）。
 - Windows 候选包：`sylva-0.2.1-windows-x64.zip`，由 `scripts/package-windows.ps1` 生成；脚本 UTF-8 BOM 已保留并通过 Windows PowerShell 5.1 解析验证。
 - 候选包在纯系统 `PATH` 下完成 `sylva --version`、标量示例、MLP Tensor Demo、Tensor 数学示例的 `check/run` 与 `.exe`/`.pdb` 验证。
-- `v0.3` 开发计划已冻结于 `docs/v0.3-plan.md`；正式发布 `v0.2.1` 后从该提交创建 `codex/v0.3-dev` 分支。
+- `v0.3` 开发计划已冻结于 `docs/v0.3-plan.md`；正式发布 `v0.2.1` 后从该提交创建 `beat/v0.3-dev` 分支。
 
 ## v0.2.0 正式版发布物
 
