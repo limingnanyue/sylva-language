@@ -1,10 +1,10 @@
 # Windows 使用与开发说明
 
-Windows x64 是 Sylva Tensor CPU 的一等支持平台。当前已发布稳定版 `v0.2.0` 在 GitHub Release 提供解压即用的 `sylva-0.2.0-windows-x64.zip`，上一稳定版本为 `v0.1.1`；仓库源码当前已完成 `v0.2.1` 完整版功能范围，尚未生成新的预编译发布包。
+Windows x64 是 Sylva Tensor CPU 的一等支持平台。当前最新正式稳定版 `v0.2.1` 在 GitHub Release 提供解压即用的 `sylva-0.2.1-windows-x64.zip`，上一稳定版本为 `v0.2.0` 与 `v0.1.1`。`v0.3` 的协程、模块导入与 `sylva.http` 尚未发布稳定版。
 
 ## 终端用户：使用正式版发布包
 
-1. 下载并校验 `sylva-0.2.0-windows-x64.zip` 及其 `.sha256` 文件。
+1. 下载并校验 `sylva-0.2.1-windows-x64.zip` 及其 `.sha256` 文件。
 2. 解压到任意包含普通字符或 Unicode/空格路径的目录。
 3. 在该目录打开 PowerShell 或命令提示符：
 
@@ -28,8 +28,8 @@ Windows x64 是 Sylva Tensor CPU 的一等支持平台。当前已发布稳定�
 校验压缩包：
 
 ```powershell
-Get-FileHash .\sylva-0.2.0-windows-x64.zip -Algorithm SHA256
-Get-Content .\sylva-0.2.0-windows-x64.zip.sha256
+Get-FileHash .\sylva-0.2.1-windows-x64.zip -Algorithm SHA256
+Get-Content .\sylva-0.2.1-windows-x64.zip.sha256
 ```
 
 ## 从源码构建编译器

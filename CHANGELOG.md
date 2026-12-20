@@ -1,8 +1,8 @@
 # 更新日志
 
-本项目遵循语义化版本号。v0.1.0 是 Sylva 首个正式发布的语言原型版本，v0.1.1 为同日发布的问题修复版本；v0.2.0 是当前最新稳定正式版，v0.2.0-test.1 至 test.4 为正式版前测试预发布。仓库当前源码已完成 v0.2.1 完整版范围，尚未发布；v0.3 开发计划已冻结于 `docs/v0.3-plan.md`。
+本项目遵循语义化版本号。v0.1.0 是 Sylva 首个正式发布的语言原型版本，v0.1.1 为同日发布的问题修复版本；v0.2.0-test.1 至 test.4 为 Tensor CPU 正式版前测试预发布，v0.2.0 为 Tensor CPU 首个正式稳定版。**v0.2.1 是当前最新正式稳定版**：在 v0.2.0 基础上补齐一维向量点积、可复现 `randn`/`set_seed`、显式 dtype 转换、基础数学/激活算子与 dtype 上下文传播，并作为 v0.3 的兼容基线（发布提交 `0a3eefb`）。`v0.3` 开发计划已冻结于 `docs/v0.3-plan.md`；其协程调度、模块导入与内置 `sylva.http` 在独立测试分支迭代，不包含在本正式版中。
 
-## [0.2.1] - 2026-12-20（待发布）
+## [0.2.1] - 2026-12-21（正式稳定版）
 
 ### 完整版范围
 
@@ -13,6 +13,12 @@
 - 新增 Tensor 数学/激活内建：`abs`、`sqrt`、`exp`、`log`、`sigmoid`、`tanh`，均支持 `f32`/`f64`、保持形状，并处理 `NaN`/`±inf`/空 Tensor 边界。
 - 修复 Tensor dtype 上下文传播：`reshape(full(...))`、带 `f64` 标注的二元表达式（如 `ones(2, 2) * 2.0`、`randn(2, 2) * 0.5`）与 `@` 两侧的显式转换/字面量推断均能正确选择 dtype；`full` 填充值经一元 `+`/`-` 表达式时也可推断 dtype。
 - 新增 `examples/tensor_math.syl`，展示转换、数学/激活与 `set_seed` + `randn`；自动化测试总数增至 40 项（6 项单元/代码生成、16 项编译器/CLI、18 项 Tensor CLI）。
+
+### 发布验证与产物
+
+- 发布提交 `0a3eefb` 在 GitHub Actions 通过 Windows（`windows-latest`）与 Linux（`ubuntu-latest`）两个任务的 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test` 与 `cargo build --release`。
+- Windows 独立包 `sylva-0.2.1-windows-x64.zip`（133242674 bytes）由 `scripts/package-windows.ps1` 生成；在纯系统 `PATH`、清除 Rust/Cargo/MSVC 环境变量后解压验证：`sylva --version` 输出 `sylva 0.2.1`，`hello.syl`、`language_tour.syl`、`tensor_demo.syl`、`tensor_math.syl` 均通过 `check`/`run`，生成 `.exe` 与 `.pdb` 并可直接运行；包内 `SHA256SUMS.txt` 清单 47 项全部校验一致。
+- 正式 Release 同时提供 `sylva-0.2.1-windows-x64.zip`、`sylva-0.2.1-source.zip`、`sylva-0.2.1-source.tar.gz` 及各自 `.sha256` 校验文件；本版本为正式稳定版（`prerelease=false`，标记 Latest），不包含 `v0.3` 的协程、模块导入或 `sylva.http`。
 
 ## [0.2.0] - 2026-12-16
 
