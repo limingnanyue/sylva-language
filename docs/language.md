@@ -100,11 +100,11 @@ while countdown > 0:
 
 ### 求值顺序
 
-默认 Rust 后端按源码从左到右求值函数调用参数、`print` 参数、f-string 插值与二元操作数。可选 C11 后端沿用宿主编译器对 C 函数实参/二元操作数的求值顺序；涉及同一变量副作用且依赖顺序的表达式应使用默认 Rust 后端。
+默认 Rust 后端按源码从左到右求值函数调用参数、`print` 参数、f-string 插值与二元操作数：每个 `print` 实参与 f-string 插值先依次求值并绑定，再统一格式化，因此其中的函数调用、`await` 等副作用严格按书写顺序发生（v0.3.0-test.1 中 f-string 内多个 `await` 曾被 `format!` 惰性求值重排，已在正式版前修复）。对张量变量先显示再在后续实参中经 `&mut` 修改时，显示值取修改前的快照。可选 C11 后端沿用宿主编译器对 C 函数实参/二元操作数的求值顺序；涉及同一变量副作用且依赖顺序的表达式应使用默认 Rust 后端。
 
 ## 4. 字符串与输出
 
-- `print(value1, value2, ...)` 用空格分隔参数并换行；无参数时输出空行。
+- `print(value1, value2, ...)` 用空格分隔参数并换行；无参数时输出空行。可打印整数、浮点、布尔、`string`、`Tensor` 与这些值的 f-string 插值；`void`、`never`、引用以及 `Task[T]`、`Request`、`Response`、`server` 句柄在编译期报错并提示可用字段（任务句柄请先 `await(task)`；`server` 可打印其属性）。
 - `print(f"...")` 会直接展开 f-string；f-string 也可作为 `string` 表达式赋给变量、返回或传递。
 - 字符串变量在赋值、传参、打印和比较时按值语义复制（Rust 后端使用克隆；C 后端使用只读 `const char *` 指针）。
 - 当前版本不支持字符串拼接运算符 `+`，可使用 f-string 构造新字符串。
@@ -285,6 +285,9 @@ from sylva.http import Response as R       # 类型或 server 别名
 - `Request`、`Response`、`Server` 是 `sylva.http` 的句柄类型；未导入时在签名中使用会报“未知类型”并提示导入。`Request` 只能由服务器根据连接构造，用户代码不能调用 `Request(...)`；`Server` 不能实例化，使用导入的 `server` 单例。
 - `server` 是零大小服务器对象，`from sylva.http import server` 或 `import sylva.http as http` 后的 `http.server` 都可访问；可起别名（`server as srv`），但不作为普通变量存储（`let s = server` 会报未定义）。`http.Response(...)` / `http.Response` 注解同理按模块别名解析。
 - 模块别名（`http`）本身不是值，不能单独打印或传参；它只用于成员访问。
+- 同一模块别名不能被第二条 `import sylva.http as ...` 重复声明，也不能与类型名、`server` 单例或另一别名重名；导入后的模块别名与 `server` 单例对全文件生效，之后不能用 `let`/赋值重新绑定同名变量（编译期报“已被导入的模块别名/服务器单例占用”）。
+- `Task`、`Request`、`Response`、`server` 句柄值没有文本表示：`print(task)`、`print(req)`、`print(resp)`、`print(server)` 及对应 f-string 插值在 `check` 阶段报错并提示可打印的字段（如 `await(task)`、`req.method`、`resp.status`、`server.routes`）。`server` 是零大小单例，不能被借用（`&server`、`&mut server`、`&Server` 形参传 `&server` 均给出“不能借用 server 单例”的诊断）。
+- 响应值遵循值语义：读取 `Response`/`Request`/`Task` 变量得到共享句柄的克隆；`resp.with_header(name, value)` 借用原值并返回带新头的新 `Response`，原 `Response` 不变、仍可继续使用；`resp.set_header(name, value)` 原地修改该变量。
 
 ## 8. 协程任务（v0.3）
 
@@ -295,16 +298,17 @@ v0.3 提供单线程、协作式的轻量任务，不引入线程、抢占或第
 | 内建 | 签名 | 说明 |
 | --- | --- | --- |
 | `spawn(expr)` | `spawn(T) -> Task[T]` | 创建任务并入队；`expr` 通常是函数调用。任务在当前任务/主程序下一次让出调度时开始执行；`expr` 为 `void` 时得到 `Task[void]` |
-| `await(task)` | `await(Task[T]) -> T` | 挂起当前任务直到目标任务完成并取回结果；任务失败时把失败传播给等待者（顶层 `await` 失败则进程以状态码 1 退出） |
+| `await(task)` | `await(Task[T]) -> T` | 挂起当前任务直到目标任务完成并取回结果；任务失败时把失败传播给等待者（顶层 `await` 失败则进程以状态码 1 退出）。结果是按值移动的一次性值；`T` 为 `void` 时可用于 `await(task)` 语句或 void 函数中的 `return await(task)` |
 | `raise(message)` | `raise(string) -> never` | 让当前任务失败；在顶层或非任务位置调用时输出 `Sylva task runtime error: ...` 并以状态码 1 退出。`never` 类型可用于返回函数的最后一条语句 |
 | `sleep_ms(ms)` | `sleep_ms(i64) -> void` | 至少等待 `ms` 毫秒；在任务内为协作等待（其他就绪任务继续运行），顶层调用则阻塞线程。负数在运行期报错 |
 | `yield_now()` | `yield_now() -> void` | 把当前任务放到就绪队列末尾，让出给其他任务；在顶层调用无效果 |
 
 - `Task[T]` 是任务句柄类型，可作为变量、参数或函数返回值（`def f(...) -> Task[i64]`）；结果类型不能是引用。`spawn`/`await`/`raise`/`sleep_ms`/`yield_now` 是内建函数，不能重定义；`await` 同时是保留关键字，不能作函数名。
-- 任务结果按值移动：第一次成功 `await` 后结果槽为空，再次 `await` 同一句柄会得到“任务结果已经被取走，不能重复 await”的错误。
+- 任务结果按值移动：第一次成功 `await` 后结果槽为空，再次 `await` 同一句柄会得到“任务结果已经被取走，不能重复 await”的错误。因此一次性等待应直接 `await(task)`；若把 `await(task)` 写在 `while` 条件等会被重复求值的位置，结果为 `true` 时下一轮条件求值必然失败（与 Python 生成器/一次性 future 类似，语言不做隐式缓存）。需要重复观察状态时请等待任务完成后把结果存入普通变量。
+- 任务句柄可作参数、返回值或存入变量；读取 `Task[T]` 变量（包括传给函数、放进 `spawn(...)` 表达式）按共享句柄克隆，多个子任务可持有同一句柄；但共享的结果只能被成功取走一次。
 - 失败的传播：任务内 `raise(msg)` 或子任务 `await` 失败会把当前任务标记为失败并记录消息；正在 `await` 它的任务被唤醒后会收到该消息并同样失败，形成链式传播；顶层 `await` 失败立即向标准错误打印 `Sylva task runtime error: 等待任务失败：<原因>` 并以状态码 1 退出。
 - 任务句柄可以被丢弃（例如 `let _t = spawn(work())`）：任务仍留在调度器中运行，主程序在到达顶层末尾（或 `server.listen` 正常停止）后排空调度器。未被 `await` 的失败任务在程序结束时由调度器报告 `Sylva task runtime error: 任务 #N 失败：<原因>` 并以状态码 1 退出。
-- 求值时机：`spawn(expr)` 创建任务时只创建协程上下文并入队；`expr` 在任务首次被调度时求值（对直接函数调用 `spawn(f(a))`，实参 `a` 在任务启动时求值，使用任务被调度时变量的当前值）。若需要固定当前值，可在 `spawn` 前把值赋给局部变量并在任务表达式中读取。
+- 求值时机与捕获：`spawn(expr)` 创建任务时只创建协程上下文并入队；`expr` 在任务首次被调度时求值（对直接函数调用 `spawn(f(a))`，实参在任务启动时求值）。任务按值捕获 `expr` 中引用的局部变量：标量（整数、浮点、布尔）按值复制；引用计数类型的值（`string`、`Tensor`、`Task[T]`、`Response`、`Request`）在 `spawn` 执行时克隆到一个任务私有的快照，调用方原变量保持不变并可继续使用（之后修改原变量不会影响任务内快照，反之亦然）。若 `expr` 使用 `await(other)`，被等待的任务句柄同样被克隆并共享同一结果。
 - 任务中可正常使用所有标量与 Tensor 运算、函数调用、`print` 与 `sylva.http` API。调度是单线程的：任务只在 `await`、`sleep_ms`、`yield_now` 及内部 I/O 轮询暂停点让出控制权，因此不存在数据竞争。
 
 ### 8.2 借用与任务边界
@@ -379,14 +383,14 @@ server.listen("127.0.0.1:8080")
 
 | 成员 | 类型 | 说明 |
 | --- | --- | --- |
-| `Response(status=200, body="text")` | `Response` | `status` 为整数状态码（100..999，按 100..999→标准原因短语映射，未知码为 `Unknown`）；`body` 为 UTF-8 文本，空字符串返回空体。位置参数 `Response(200, "text")` 等价 |
+| `Response(status=200, body="text")` | `Response` | `status` 为最终响应的整数状态码 `200..=999`（常见注册状态码映射到标准原因短语，其余为 `Unknown`；`1xx` 是临时响应，处理器返回时按无效响应记为 `500`）；`body` 为 UTF-8 文本，空字符串返回空体。位置参数 `Response(200, "text")` 等价 |
 | `Response(status=200, body_hex="00ff")` | `Response` | 与 `body` 二选一：`body_hex` 为偶数长度十六进制串（大小写均可），生成原始二进制响应体；奇数长度或非法字符在运行期报错。`Response` 暂不支持 `headers=` 关键字参数（编译期报错） |
 | `resp.status` / `resp.body` / `resp.body_hex` / `resp.body_len` | `i64`/`string`/`string`/`i64` | 只读访问器（`body` 为有损 UTF-8；二进制用 `body_hex`/`body_len`） |
 | `resp.header(name)` | `string` | 读取已设置的响应头（大小写不敏感，未设置返回 `""`） |
-| `resp.set_header(name, value)` | `void` | 设置/覆盖响应头；名称必须是 HTTP token，值不能含 CR/LF/NUL 等控制字符，否则运行期报错 |
-| `resp.with_header(name, value)` | `Response` | 返回追加/覆盖该响应头后的新 `Response`（原值保持值语义），可链式调用 |
+| `resp.set_header(name, value)` | `void` | 原地设置/覆盖响应头（名称大小写不敏感地匹配已有头，同名单值覆盖；要发送多个 `Set-Cookie` 等重复头目前不支持，每个名称只保留最后设置的值）；名称必须是 HTTP token，值不能含 CR/LF/NUL 等控制字符，否则运行期报错并使该请求返回 `500` |
+| `resp.with_header(name, value)` | `Response` | 借用原值并返回带该响应头的新 `Response`（原值不变，值语义），可链式调用 |
 
-框架错误页：`404`→`404 Not Found\n`、`405`→`405 Method Not Allowed\n`（带 `Allow` 头）、`408`、`413`、`431` 等由服务器自动生成的文本响应，统一为 `Content-Type: text/plain; charset=utf-8`、`Content-Length`、`Connection: close`。
+框架错误页：`404`→`404 Not Found\n`、`405`→`405 Method Not Allowed\n`（带 `Allow` 头）、`408`、`413`、`431` 等由服务器自动生成的文本响应，统一为 `Content-Type: text/plain; charset=utf-8`、`Content-Length`、`Connection: close`。对 `HEAD` 请求，包括解析阶段拒绝（400/408/413/414/431/501/505）与序列化失败（500）在内的所有框架错误页都只发送头部与 `Content-Length`，不发送消息体（RFC 9110 §9.3.2）。
 
 ### 9.3 HTTP/1.1 行为与限制
 
@@ -394,8 +398,8 @@ server.listen("127.0.0.1:8080")
 - 请求目标必须以 `/` 开头；查询串不参与路由匹配；静态路由按解码后的路径精确匹配。百分号转义无效、解码出控制字符或非 UTF-8 返回 `400`。
 - 请求头：`HTTP/1.1` 必须带 `Host`；头名必须是 token（冒号前空白会 `400`）；值不能含控制字符；同名 `Content-Length` 值不一致 `400`；单个无效 `Content-Length` `400`。`Transfer-Encoding`（含 `chunked`）返回 `501`；仅支持 `HTTP/1.0` 与 `HTTP/1.1`（其它 `HTTP/x` 返回 `505`）。`Expect: 100-continue` 在读取请求体前发送 `HTTP/1.1 100 Continue`。
 - 上限：请求行 ≤ 4096 字节（超限 `414`）；单个请求头行 ≤ 8192 字节、请求头数量 ≤ 100、请求头块总计 ≤ 32 KiB（超限 `431`）；请求体按 `server.max_body`（硬上限 16 MiB）拒绝为 `413`，并在读取请求体前检查 `Content-Length`。
-- 持久连接：HTTP/1.1 默认 `Connection: keep-alive`，客户端 `Connection: close` 或处理器/框架返回 `Connection: close` 时关闭；HTTP/1.0 仅在显式 `Connection: keep-alive` 且 `server.keepalive` 为真时保持。`server.keepalive = false` 时总在响应后关闭。`5xx` 响应关闭连接。响应中的 `Content-Length`、`Connection`、`Transfer-Encoding` 由运行时掌管，处理器设置的同名头被忽略；不实现分块响应编码。
-- 响应序列化：`HTTP/1.1 <status> <reason>\r\n`，保留用户头（`set_header`/`with_header`），若响应体非空且未设置 `Content-Type` 则补 `text/plain; charset=utf-8`，`Content-Length` 按字节数输出；`204`/`304`/`1xx` 不输出 `Content-Length` 与响应体。状态码超出 100..999 或非法响应头会产生运行期错误并改为 `500`。
+- `server.debug_exchange(raw)` 面向确定性的内存测试：输入缓冲区耗尽即视为 EOF，因此只有一次请求的 keep-alive 响应会立即返回而不会等待 `server.timeout_ms`；同一字符串里用 `Connection: keep-alive` 分隔的多个流水线请求会依次得到响应，空字符串输入返回空字符串并安静结束。调试交换仍会执行真实的解析/路由/处理器/序列化与上述错误诊断（诊断写到标准错误）。\n- 持久连接：HTTP/1.1 默认 `Connection: keep-alive`，客户端 `Connection: close` 或处理器/框架返回 `Connection: close` 时关闭；HTTP/1.0 仅在显式 `Connection: keep-alive` 且 `server.keepalive` 为真时保持。`server.keepalive = false` 时总在响应后关闭。`5xx` 响应关闭连接。响应中的 `Content-Length`、`Connection`、`Transfer-Encoding` 由运行时掌管，处理器设置的同名头被忽略；不实现分块响应编码。
+- 响应序列化：`HTTP/1.1 <status> <reason>\r\n`，保留用户头（`set_header`/`with_header`），若响应体非空且未设置 `Content-Type` 则补 `text/plain; charset=utf-8`，`Content-Length` 按字节数输出；`204`/`304` 不输出 `Content-Length` 与响应体（处理器给出的 `body` 被丢弃）。状态码超出 `200..=999`、处理器返回 `1xx` 临时状态码或非法响应头会产生运行期错误（记录 `Sylva http runtime error: 来自 <peer> 的响应无效（已改为返回 500）：…`）并改为 `500`、关闭连接。`100 Continue` 只由运行时在 `Expect: 100-continue` 且存在非空请求体时自动发送。
 - 超时：`server.timeout_ms` 是不完整请求头与不完整请求体各自的读取预算；超时后若尚未收到任何字节则安静关闭空闲连接，否则返回 `408 Request Timeout` 并记录诊断。发送响应单次预算 15 秒，客户端提前断开或发送中途断开均不导致服务器崩溃。
 - 套接字错误/端口占用等绑定失败在 `listen` 调用处以 `Sylva http runtime error: 无法监听 <地址>：<原因>` 报告并以状态码 1 退出；畸形/超限请求以 `Sylva http runtime error: 来自 <peer> 的请求被拒绝：<状态> <原因短语>（<细节>）` 记录到标准错误并返回对应 4xx/5xx 响应。所有长度计算使用 checked/饱和运算，不使用 `panic!`。
 - 平台：Windows 生成程序保持 `no_std + alloc`，通过 `raw-dylib` 链接系统 `ws2_32.dll`（Winsock `socket/bind/listen/accept/recv/send/WSAPoll` 等）并使用非阻塞套接字 + 轮询；Linux 生成程序使用宿主 `std::net` 非阻塞流，`listen` 的阻塞 `accept` 由辅助线程完成并把连接交给单线程协作调度器。不引入第三方 crate；不实现 TLS/HTTPS、HTTP/2、WebSocket、分块编码、反向代理或完整中间件生态。
