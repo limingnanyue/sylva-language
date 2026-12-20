@@ -1,6 +1,6 @@
 # 路线图
 
-路线图描述开发方向，不代表未来功能已经可用。v0.1.1 完成了基础语言原型里程碑；v0.2.0 是首个 Tensor CPU 正式稳定版，**v0.2.1 是当前最新正式稳定版**（Tensor CPU 完整版）并作为 v0.3 的兼容基线；当前 `beat/v0.3-dev` 分支发布 `0.3.0-test.1` 测试预发布，已完成 v0.3 的协程调度、`sylva.http` 与最小 Web 服务示例，Windows 本机验证与 Linux 实机 CI 均已通过，待验收后确定正式稳定版。
+路线图描述开发方向，不代表未来功能已经可用。v0.1.1 完成了基础语言原型里程碑；v0.2.0 是首个 Tensor CPU 正式稳定版，v0.2.1 是 v0.2 系列完整版；**v0.3.0 是当前最新正式稳定版**：在 v0.2.1 兼容基线之上交付轻量协程调度、顶层模块导入、内置 `sylva.http` HTTP/1.1 服务器与最小 Web 服务示例，经 `0.3.0-test.1` 测试预发布、独立缺陷审计与 Windows/Linux 实机 CI 后发布。
 
 ## v0.1：语言原型（v0.1.1 已完成）
 
@@ -30,7 +30,7 @@
 
 v0.2 范围、语法、迭代里程碑和验收记录见 [`docs/v0.2-plan.md`](docs/v0.2-plan.md)。
 
-## v0.3：并发与后端服务（`0.3.0-test.1` 测试预发布，M1–M5 已实现，待转正式版）
+## v0.3：并发与后端服务（`v0.3.0` 正式稳定版已完成）
 
 - [x] 顶层模块导入最小闭环：`import sylva.http [as alias]`、`from sylva.http import Request, Response, Server, server [as alias]`，未知模块/导出/重复导入诊断，既有无模块程序兼容。
 - [x] 轻量协程：`spawn(expr)`、`await(task)`、`raise(message)`、`sleep_ms(ms)`、`yield_now()`；`Task[T]` 句柄/结果按值移动、单线程 FIFO 就绪队列、协作式调度与公平轮次；Windows `kernel32` fiber（`no_std + alloc`）与 Linux `ucontext` 双平台实现；任务失败传播、未等待失败报告与引用逃逸编译期拒绝。
@@ -39,7 +39,8 @@ v0.2 范围、语法、迭代里程碑和验收记录见 [`docs/v0.2-plan.md`](d
 - [x] `examples/http_hello.syl`、`examples/http_routes.syl`、`examples/tasks_demo.syl`；`tests/http_tasks_cli.rs` 28 项集成测试（含真实回环 HTTP 端到端、并发连接、超时与优雅关闭）。
 - [x] 文档、CHANGELOG、语言手册与版本号进入 `0.3.0-test.1`；Windows 独立发布包脚本与便携验证覆盖 v0.3 示例；Linux 运行时通过交叉目标类型检查，并在 GitHub Actions `ubuntu-latest` 实机运行全部 68 项测试通过（CI run 50659029895），`windows-latest` 同样通过。
 - [x] M5（测试预发布）：Linux 实机 CI 门禁通过，发布 `v0.3.0-test.1` GitHub pre-release（`prerelease=true`，不设为 Latest），上传 Windows 独立包、源码归档与校验文件。
-- [ ] 完成全部验收与后续缺陷收敛后整理稳定改动到 `main` 并发布 `v0.3.0` 正式版。
+- [x] 正式版前独立缺陷审计与修复：修复嵌套调度轮次后任务身份丢失、`spawn` 对引用计数变量按移动捕获（E0382）、`Response.with_header` 值语义、`print`/f-string 中 `await`/副作用重排、`HEAD` 框架错误页带消息体、`debug_exchange` keep-alive 等待满超时、`1xx` 处理器状态、原因短语覆盖、导入冲突/句柄打印/`&server` 借用诊断、void `return await`、CLI 命令校验等问题，回归测试增至 79 项（v0.3 新增 39 项）。
+- [x] 整理稳定改动到 `main`，发布 `v0.3.0` 正式稳定版（GitHub 正式 Release，标记 Latest，Windows 独立包与源码归档及校验文件）。
 
 完整范围、语法基线、M0–M5 里程碑与验收矩阵见 [`docs/v0.3-plan.md`](docs/v0.3-plan.md)。
 

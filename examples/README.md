@@ -19,4 +19,4 @@
 .\sylva.exe build .\examples\http_hello.syl -o .\http_hello.exe
 ```
 
-`http_hello.syl` 与 `http_routes.syl` 的 `run`/`build` 会启动服务器并阻塞，直到进程被终止或调用 `server.shutdown()`；`http_hello.syl` 默认监听 `127.0.0.1:8080`，`http_routes.syl` 为 `127.0.0.1:8080`。启动后可在另一终端访问 `http://127.0.0.1:8080/` 与 `/health`，示例用完后终止服务器进程即可。`bench/tensor_matmul.syl` 提供 128×128 `f32` 矩阵乘 CPU 基线。TLS/HTTPS、WebSocket、模板引擎、GUI、Wasm 与自动微分示例将在对应语言里程碑和标准库实现后加入。
+`http_hello.syl` 与 `http_routes.syl` 的 `run`/`build` 会启动服务器并阻塞，直到进程被终止或调用 `server.shutdown()`；两者默认监听 `127.0.0.1:8080`。启动后可在另一终端访问 `http://127.0.0.1:8080/` 与 `/health`，`http_routes.syl` 还提供 `POST /shutdown` 用于触发优雅停止，示例用完后终止服务器进程即可。`bench/tensor_matmul.syl` 提供 128×128 `f32` 矩阵乘 CPU 基线。TLS/HTTPS、WebSocket、模板引擎、GUI、Wasm 与自动微分示例将在对应语言里程碑和标准库实现后加入。

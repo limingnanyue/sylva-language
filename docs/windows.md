@@ -1,10 +1,10 @@
 # Windows 使用与开发说明
 
-Windows x64 是 Sylva 的一等支持平台。**当前最新正式稳定版 `v0.2.1`** 在 GitHub Release 提供解压即用的 `sylva-0.2.1-windows-x64.zip`，上一稳定版本为 `v0.2.0` 与 `v0.1.1`。`v0.3` 处于 `0.3.0-test.1` 测试预发布（`beat/v0.3-dev` 分支），其 Windows 预发布包见 GitHub pre-release，尚未成为正式稳定版。
+Windows x64 是 Sylva 的一等支持平台。**当前最新正式稳定版 `v0.3.0`** 在 GitHub Release 提供解压即用的 `sylva-0.3.0-windows-x64.zip`，上一稳定版本为 `v0.2.1`、`v0.2.0` 与 `v0.1.1`。`0.3.0-test.1` 测试预发布保留为预发布记录。
 
 ## 终端用户：使用正式版发布包
 
-1. 下载并校验 `sylva-0.2.0-windows-x64.zip` 及其 `.sha256` 文件。
+1. 下载并校验 `sylva-0.3.0-windows-x64.zip` 及其 `.sha256` 文件。
 2. 解压到任意包含普通字符或 Unicode/空格路径的目录。
 3. 在该目录打开 PowerShell 或命令提示符：
 
@@ -24,13 +24,13 @@ Windows x64 是 Sylva 的一等支持平台。**当前最新正式稳定版 `v0.
 - `libcore`、`liballoc`、`libcompiler_builtins` 的 `.rlib` / `.rmeta`：Windows `no_std + alloc` 标量、字符串与 `SvTensor` CPU 运行时所需库。
 - `licenses/`：Rust/LLVM 与相关库的许可证原文及版本说明。
 
-默认后端生成的程序只链接 Windows 系统自带的 `kernel32.dll`（含 `sylva.http` 时另链接系统 `ws2_32.dll`），并输出同名的 `.exe` 与 `.pdb`。编译器会为生成的程序设置 UTF-8 控制台代码页，支持中文源码、Unicode 标识符、中文输出与 Tensor 打印。
+默认后端生成的程序只链接 Windows 系统自带的 `kernel32.dll`（含 `sylva.http` 时另链接系统 `ws2_32.dll`），并输出同名的 `.exe` 与 `.pdb`。编译器会为生成的程序设置 UTF-8 控制台代码页，支持中文源码、Unicode 标识符、中文输出与 Tensor 打印。`v0.3.0` 正式版修复了测试预发布中发现的协程调度、`spawn` 按值捕获、`Response` 值语义、`print`/f-string 求值顺序与 HTTP `HEAD`/keep-alive/`1xx` 等缺陷，详见更新日志 `[0.3.0]`。
 
 校验压缩包：
 
 ```powershell
-Get-FileHash .\sylva-0.2.0-windows-x64.zip -Algorithm SHA256
-Get-Content .\sylva-0.2.0-windows-x64.zip.sha256
+Get-FileHash .\sylva-0.3.0-windows-x64.zip -Algorithm SHA256
+Get-Content .\sylva-0.3.0-windows-x64.zip.sha256
 ```
 
 ## 从源码构建编译器

@@ -1,6 +1,36 @@
 # 更新日志
 
 本项目遵循语义化版本号。v0.1.0 是 Sylva 首个正式发布的语言原型版本，v0.1.1 为同日发布的问题修复版本；v0.2.0-test.1 至 test.4 为 Tensor CPU 正式版前测试预发布，v0.2.0 是首个 Tensor CPU 正式稳定版。**v0.2.1 是当前最新正式稳定版**（Tensor CPU 完整版，2026-12-21 发布，标签 `v0.2.1` 指向发布提交 `0a3eefb`）。`v0.3` 开发计划已冻结于 `docs/v0.3-plan.md`；当前 `beat/v0.3-dev` 分支以 **`0.3.0-test.1` 测试预发布**迭代协程调度、模块导入与内置 `sylva.http`，尚未合并到 `main` 或发布正式稳定版。（本文件在 v0.3 测试分支上同时保留 0.2.1 的发布记录：该记录已随 `main` 的 `v0.2.1` 正式版发布。）
+本项目遵循语义化版本号。v0.1.0 是 Sylva 首个正式发布的语言原型版本，v0.1.1 为同日发布的问题修复版本；v0.2.0-test.1 至 test.4 为 Tensor CPU 正式版前测试预发布，v0.2.0 是首个 Tensor CPU 正式稳定版，v0.2.1 是 v0.2 系列完整稳定版。**v0.3.0 是当前最新正式稳定版**（2026-12-21 发布）：在 v0.2.1 的标量语言、借用检查、CPU Tensor 与独立 Windows 工具链之上，新增单线程协作式协程、顶层模块导入与编译器内置 `sylva.http` HTTP/1.1 服务器。`0.3.0-test.1` 是正式版前的测试预发布；正式版前完成了独立缺陷审计并修复下列问题。
+
+## [0.3.0] - 2026-12-21（正式稳定版）
+
+### 正式版范围
+
+- 在 v0.2.1 的全部标量、借用检查、CPU Tensor（`f32`/`f64`、静态/符号/动态形状、广播、`@` 含一维点积、`.T`、归约、激活/数学、`randn`/`set_seed`、`to_f32`/`to_f64`）与独立 Windows 工具链之上，新增：顶层模块导入（`import sylva.http [as alias]`、`from sylva.http import Request, Response, Server, server [as alias]`，支持类型别名）、单线程协作式协程（`spawn`/`await`/`raise`/`sleep_ms`/`yield_now`，`Task[T]` 句柄与结果值语义、失败传播、引用逃逸编译期拒绝）、编译器内置 `sylva.http` HTTP/1.1 服务器（静态路由、`GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS`、`Request`/`Response` 访问器、`server` 配置与优雅停止、`debug_exchange` 内存交换、默认 keep-alive、`Content-Length` 请求体、`Expect: 100-continue`、请求行/头/体上限、408 超时、404/405/500/400/413/414/431/501/505 状态、处理器故障任务隔离与并发连接）。详细范围与测试预发布期间的全部交付见下一节 `0.3.0-test.1` 记录。
+- 运行平台：Windows x64（`no_std + alloc`，`kernel32` fiber + `ws2_32.dll` Winsock；独立发布包内置固定 Rust 工具链子集）；Linux x64（宿主 `std`，`ucontext` 协程 + `std::net` 与专用 `accept` 线程；CI 实机运行全部测试）。C11 后端对协程内建、`sylva.http`、Tensor 与 `set_seed` 返回“仅支持默认 Rust 后端”的明确诊断，其余标量程序保持原有 C 后端。
+
+### 正式版前修复（相对 0.3.0-test.1）
+
+发布前对测试预发布做了独立审计（任务/协程代码生成、HTTP 运行时与语言/诊断/CLI 三个方向），以下真实缺陷已修复并加入回归测试：
+
+- **协程调度**：任务内调用 `server.listen(...)` 等会驱动嵌套调度轮的 API 返回后，原先会丢失当前任务身份（`raise` 被误判为顶层错误直接终止进程、`sleep_ms` 阻塞整线程、`await` 不再登记等待者）。现在嵌套调度轮次结束恢复调用者上下文与当前任务编号，任务可在 `listen` 返回后继续 `sleep`/`await`/`raise`/再次 `listen` 并正确被外层 `await` 等待。
+- **`spawn` 按值捕获**：`String`、`Tensor`、`Task`、`Response`、`Request` 变量原先被 `move ||` 闭包移走，调用方之后再使用会在 rustc 报 E0382/E0505（“后端编译器退出”）。现在在 `spawn` 时把被引用的引用计数变量克隆到任务私有快照，调用方原变量保持可用、后续修改互不影响；多个任务可共享同一 `Task` 句柄（结果仍只能成功取走一次）。含 `Task[Tensor]` 返回/参数的程序也会正确嵌入 Tensor 运行时。
+- **`Response` 值语义**：`with_header` 改为借用 `&self` 并返回带新头的新值，原 `Response` 不变且可继续读取/修改/返回；`set_header` 仍原地修改变量。`Response`/`Request`/`Task` 变量读取按句柄克隆，修复了通过 `with_header` 链式使用后原值不可用的问题。
+- **求值与副作用顺序**：`print` 的每个实参与 f-string 的每个插值现在严格按源码从左到右求值并绑定后再统一格式化；修复 f-string 中多个 `await` 被 `format!` 惰性求值重排（后一个任务先于前一个完成）、插值中的用户函数副作用晚于后续实参的问题。对“先显示张量、再经 `&mut` 修改”的写法保留快照语义。
+- **返回与临时状态**：void 函数允许 `return await(task)`（等待 void 任务并返回，失败照常传播）；`raise(...)` 仍可作为 `never` 结尾。处理器返回 `1xx` 临时状态码原先会原样发出并让 keep-alive 客户端等待后续响应，现在按无效响应记录诊断并返回 `500`（`Expect: 100-continue` 的 `100 Continue` 仍由运行时自动发送）；`204`/`304` 行为不变。
+- **HTTP 协议细节**：`HEAD` 请求的框架错误页（解析阶段 400/408/413/414/431/501/505 与序列化失败 500）不再携带消息体，只保留头部与 `Content-Length`；`GET` 错误页不变。状态原因短语补齐常见注册状态码（101/102/103、203/205/207/208/226、300/305、402/406/407/412/416/417/418/421/423/424/425/426/428/451、506/507/508/510/511 等）。
+- **`server.debug_exchange`**：内存输入耗尽即视为 EOF。修复 keep-alive 响应（或已关闭的对端）要等满 `server.timeout_ms` 才返回的问题——默认 5 秒、`timeout_ms=600000` 时单次调用曾阻塞约 10 分钟；现在立即返回，同一字符串中的多个流水线请求仍依次得到响应。
+- **导入与名称**：重复的 `import sylva.http as http` 与别名/类型/`server` 单例之间的冲突原先被静默接受，现在编译期报错；导入后的模块别名与 `server` 单例不能被后续 `let` 重新定义。`print`/f-string 输出 `Task[T]`、`Request`、`Response`、`server` 句柄原先通过 `check` 后在 rustc 失败（无 Display），现在给出针对性编译期提示（如先 `await(task)`、打印 `resp.status`/`server.routes`）；`&server`/`&mut server`/`&Server` 形参传 `&server` 原先触发“内部错误”，现在报“不能借用 `server` 单例”。
+- **CLI**：未知子命令先报“未知命令”而不再先尝试读取源文件；`--help`/`--version` 拒绝多余参数；缺少源文件时提示对应命令用法；`check` 多余参数与 `run --emit-c` 的诊断保持明确。
+- **回归测试**：`tests/http_tasks_cli.rs` 由 28 项增至 39 项（新增 11 项：嵌套调度轮次后的任务继续执行、引用计数变量按值快照捕获、`Response` 值语义、导入冲突与遮蔽、句柄打印与 `&server` 诊断、`HEAD` 错误页无体、`debug_exchange` keep-alive/流水线即时返回、原因短语全表、处理器 `1xx` 被拒、`print`/f-string 从左到右求值与 void `return await`、CLI 边界）。全量自动化测试共 **79 项**（6 单元/代码生成 + 16 编译器/CLI + 39 HTTP/协程 CLI + 18 Tensor CLI）。
+- **未变更且已复核的已知设计限制**：单线程协作式、无抢占；任务表达式在首次被调度时求值；任务结果为一次性值；HTTP 仅 IPv4、不支持 TLS/HTTPS、HTTP/2、WebSocket、分块传输、路径参数模板、JSON 标准库、中间件或静态托管；响应头每个名称只保留一个值（不能发送多个 `Set-Cookie`）；处理器的 `1xx` 不作为最终响应；C 后端不支持协程/HTTP/Tensor。
+
+### 验证
+
+- GitHub Actions CI（`windows-latest` 与 `ubuntu-latest`）：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --all-targets`（79 项全部通过，Linux 实机运行全部测试含真实回环 HTTP）与 `cargo build --release` 全部通过。测试预发布后修复轮次提交 `587a984`（版本 `0.3.0-test.2`）的 CI run 为 `50666043920`；正式版仅将版本号从 `0.3.0-test.2` 恢复为 `0.3.0` 并更新发布文档。
+- 本机 Windows x64：`cargo fmt --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --all-targets`（79 项通过）、`cargo build --release`；`scripts/package-windows.ps1` 在纯系统 `PATH` 下完成便携验证（标量、Tensor、`tasks_demo.syl`、`http_hello.syl` 真实回环 GET `/`、`/health`、`/missing`）。
+- 发布产物：`sylva-0.3.0-windows-x64.zip`、`sylva-0.3.0-source.zip`、`sylva-0.3.0-source.tar.gz` 及各自 `.sha256`；标签 `v0.3.0` 指向正式版提交；GitHub 正式 Release（`prerelease=false`，标记 Latest）。此前 `v0.3.0-test.1` 测试预发布保留为预发布记录。
 
 ## [0.3.0-test.1] - 2026-12-21（测试预发布）
 
