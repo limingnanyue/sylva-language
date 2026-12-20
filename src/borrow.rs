@@ -244,6 +244,14 @@ impl FlowBuilder<'_> {
                 self.nodes[id].succ = vec![body_entry, after];
                 id
             }
+            Stmt::Import { .. } => {
+                let id = self.push_node(FlowNode {
+                    succ: vec![after],
+                    ..FlowNode::default()
+                });
+                self.stmt_nodes.insert(key, id);
+                id
+            }
             Stmt::Break(_) => {
                 let id = self.push_node(FlowNode {
                     succ: loops
@@ -306,6 +314,14 @@ fn collect_expr_uses(expression: &Expr, ref_ids: &HashSet<VarId>, uses: &mut Has
                 if let FStringPart::Value(value) = part {
                     collect_expr_uses(value, ref_ids, uses);
                 }
+            }
+        }
+        ExprKind::Arg { value, .. } => collect_expr_uses(value, ref_ids, uses),
+        ExprKind::Member { object, .. } => collect_expr_uses(object, ref_ids, uses),
+        ExprKind::MethodCall { object, args, .. } => {
+            collect_expr_uses(object, ref_ids, uses);
+            for arg in args {
+                collect_expr_uses(arg, ref_ids, uses);
             }
         }
         ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::String(_) => {}
@@ -481,6 +497,9 @@ impl<'a> BorrowChecker<'a> {
                             *span,
                         )?;
                     }
+                    AssignTarget::Member { object, .. } => {
+                        self.check_expr(object, &active, &mut temps)?;
+                    }
                     AssignTarget::Deref(inner) => {
                         let ExprKind::Name(_) = &inner.kind else {
                             return Err(error(*span, "内部错误：解引用目标不是变量"));
@@ -507,6 +526,7 @@ impl<'a> BorrowChecker<'a> {
                 let mut temps = Vec::new();
                 self.check_expr(expression, &active, &mut temps)?;
             }
+            Stmt::Import { .. } => {}
             Stmt::Return(value, _) => {
                 if let Some(value) = value {
                     let mut temps = Vec::new();
@@ -573,9 +593,14 @@ impl<'a> BorrowChecker<'a> {
                 Ok(())
             }
             ExprKind::Name(_) => {
-                let binding = expression
-                    .binding
-                    .ok_or_else(|| error(expression.span, "内部错误：变量没有绑定标识"))?;
+                let Some(binding) = expression.binding else {
+                    // Names without a lexical binding: the module-level `server`
+                    // singleton, route handler function names and imported HTTP
+                    // type aliases. They never own borrowed state; only
+                    // reference bindings can hold a borrow and references cannot
+                    // be aliased or exported, so skipping them is sound.
+                    return Ok(());
+                };
                 let info = self
                     .checked
                     .bindings
@@ -595,6 +620,31 @@ impl<'a> BorrowChecker<'a> {
             }
             ExprKind::Unary { value, .. } => self.check_expr(value, active, temps),
             ExprKind::Transpose { value } => self.check_expr(value, active, temps),
+            ExprKind::Arg { value, .. } => self.check_expr(value, active, temps),
+            ExprKind::Member { object, .. } => {
+                // The module alias `sylva.http` / `http` has no binding; it is
+                // only a namespace for `server` and the HTTP types. Its nested
+                // member (`http.server`) is likewise a pure namespace access.
+                if is_namespace_expr(object) {
+                    return Ok(());
+                }
+                self.check_expr(object, active, temps)
+            }
+            ExprKind::MethodCall { object, args, .. } => {
+                // Type-constructor style calls on a module alias (`http.Response(...)`)
+                // have no receiver value to check.
+                if is_namespace_expr(object) {
+                    for arg in args {
+                        self.check_expr(arg, active, temps)?;
+                    }
+                    return Ok(());
+                }
+                self.check_expr(object, active, temps)?;
+                for arg in args {
+                    self.check_expr(arg, active, temps)?;
+                }
+                Ok(())
+            }
             ExprKind::TensorLiteral(items) => {
                 for item in items {
                     self.check_expr(item, active, temps)?;
@@ -632,6 +682,33 @@ impl<'a> BorrowChecker<'a> {
             ExprKind::Call { name, args }
                 if name == "print" || crate::semantic::is_tensor_builtin(name) =>
             {
+                for arg in args {
+                    self.check_expr(arg, active, temps)?;
+                }
+                Ok(())
+            }
+            ExprKind::Call { name, args } if crate::semantic::is_task_builtin(name) => {
+                // Task boundaries capture by value only. `spawn(expr)` must not
+                // capture any reference: reject both direct `&x` / `&mut x`
+                // arguments and propagation of an existing reference variable
+                // into the spawned computation. `await`, `raise`, `sleep_ms`
+                // and `yield_now` evaluate their arguments in the current task.
+                if name == "spawn" {
+                    if let Some(arg) = args.first() {
+                        self.reject_task_escapes(arg)?;
+                    }
+                }
+                for arg in args {
+                    self.check_expr(arg, active, temps)?;
+                }
+                Ok(())
+            }
+            ExprKind::Call { name, args }
+                if self.checked.uses_http
+                    && (matches!(name.as_str(), "Response" | "Request" | "Server")
+                        || !self.checked.function_types.contains_key(name)) =>
+            {
+                // HTTP constructors and module helpers take values, never borrows.
                 for arg in args {
                     self.check_expr(arg, active, temps)?;
                 }
@@ -709,6 +786,85 @@ impl<'a> BorrowChecker<'a> {
         }
     }
 
+    /// Rejects reference capture across a `spawn(...)` boundary.
+    fn reject_task_escapes(&self, expression: &Expr) -> Result<(), String> {
+        match &expression.kind {
+            ExprKind::Ref { .. } => {
+                return Err(error(
+                    expression.span,
+                    "任务边界只能按值捕获；`spawn(...)` 中不能借用 `&变量`/`&mut 变量`，引用生命周期不能逃逸到任务中",
+                ));
+            }
+            ExprKind::Name(_) => {
+                if let Some(binding) = expression.binding {
+                    if self
+                        .checked
+                        .bindings
+                        .get(&binding)
+                        .is_some_and(|info| info.ty.contains_reference())
+                    {
+                        return Err(error(
+                            expression.span,
+                            "任务边界只能按值捕获；不能把引用变量传入 `spawn(...)` 的表达式",
+                        ));
+                    }
+                }
+            }
+            ExprKind::Deref { .. } => {
+                return Err(error(
+                    expression.span,
+                    "任务边界只能按值捕获；`spawn(...)` 中不能解引用引用变量",
+                ));
+            }
+            ExprKind::Unary { value, .. }
+            | ExprKind::Transpose { value }
+            | ExprKind::Arg { value, .. }
+            | ExprKind::Member { object: value, .. } => self.reject_task_escapes(value)?,
+            ExprKind::Binary { left, right, .. } => {
+                self.reject_task_escapes(left)?;
+                self.reject_task_escapes(right)?;
+            }
+            ExprKind::TensorLiteral(items) => {
+                for item in items {
+                    self.reject_task_escapes(item)?;
+                }
+            }
+            ExprKind::FString(parts) => {
+                for part in parts {
+                    if let FStringPart::Value(value) = part {
+                        self.reject_task_escapes(value)?;
+                    }
+                }
+            }
+            ExprKind::MethodCall { object, args, .. } => {
+                self.reject_task_escapes(object)?;
+                for arg in args {
+                    self.reject_task_escapes(arg)?;
+                }
+            }
+            ExprKind::Call { name, args } => {
+                let expects_reference_param = |index: usize| -> bool {
+                    self.checked
+                        .function_types
+                        .get(name)
+                        .and_then(|(params, _)| params.get(index))
+                        .is_some_and(|param| param.is_reference())
+                };
+                for (index, arg) in args.iter().enumerate() {
+                    if expects_reference_param(index) {
+                        return Err(error(
+                            arg.span,
+                            format!("任务边界只能按值捕获；`spawn(...)` 中不能调用需要引用参数的函数 `{name}`"),
+                        ));
+                    }
+                    self.reject_task_escapes(arg)?;
+                }
+            }
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::String(_) => {}
+        }
+        Ok(())
+    }
+
     fn check_access(
         &self,
         place: Place,
@@ -760,4 +916,14 @@ impl<'a> BorrowChecker<'a> {
 
 fn error(span: Span, message: impl AsRef<str>) -> String {
     format!("{}:{}: {}", span.line, span.column, message.as_ref())
+}
+
+/// True when `expression` denotes a compile-time namespace (a module alias or a
+/// member of one) rather than a runtime value.
+fn is_namespace_expr(expression: &Expr) -> bool {
+    match &expression.kind {
+        ExprKind::Name(_) => expression.binding.is_none(),
+        ExprKind::Member { object, .. } => object.binding.is_none() && is_namespace_expr(object),
+        _ => false,
+    }
 }

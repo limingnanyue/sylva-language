@@ -1,0 +1,36 @@
+# Sylva v0.3 协程调度示例：spawn / await / yield_now / sleep_ms。
+# 运行：sylva run examples/tasks_demo.syl
+# 单线程协作式调度：任务只在 yield_now / sleep_ms / await 处让出执行权，
+# 按值捕获局部变量，结果由 await 取回。
+
+def scaled_sum(values: Tensor[f32, (N)], factor: f32) -> f32:
+    let partial = sum(values) * factor
+    # 协作让出：其它就绪任务可以在本次计算中途运行。
+    yield_now()
+    return partial
+
+
+def delayed(label: string, millis: i64) -> string:
+    sleep_ms(millis)
+    return label
+
+
+def detached_report(total: f32) -> void:
+    print(f"detached task finished: total={total}")
+
+
+let data: Tensor[f32, (4)] = [1, 2, 3, 4]
+let total = spawn(scaled_sum(data, 2.0))
+let first = spawn(delayed("alpha", 20))
+let second = spawn(delayed("beta", 5))
+
+print("awaiting in source order (tasks ran cooperatively):")
+print("  scaled_sum ->", await(total))
+print("  first      ->", await(first))
+print("  second     ->", await(second))
+
+# 任务句柄可以丢弃：任务仍在调度器中运行，并在程序退出前完成。
+let report_input = spawn(scaled_sum([1, 2], 3.0))
+let _report = spawn(detached_report(await(report_input)))
+print("main continues while the detached task is pending")
+yield_now()

@@ -127,7 +127,7 @@ impl<'a> Lexer<'a> {
                     self.advance();
                 }
                 self.push(TokenKind::Symbol(op.to_string()), span);
-            } else if "+-*/%@.=<>():,[]&".contains(ch) {
+            } else if "+-*/%@.=<>():,[]&{};".contains(ch) {
                 self.advance();
                 self.push(TokenKind::Symbol(ch.to_string()), span);
             } else {

@@ -51,6 +51,16 @@ pub fn generate_c(checked: &CheckedProgram) -> Result<String, String> {
             "Tensor/随机 CPU 运行时在 v0.2 仅支持默认 Rust 后端；可选 C11 后端暂不支持 Tensor 或 set_seed".into(),
         );
     }
+    if checked.uses_http {
+        return Err(
+            "`sylva.http` HTTP 服务器仅支持默认 Rust 后端；可选 C11 后端不支持 HTTP 或 server.route/listen".into(),
+        );
+    }
+    if checked.uses_tasks {
+        return Err(
+            "协程任务（spawn/await/raise/sleep_ms/yield_now）仅支持默认 Rust 后端；可选 C11 后端不支持协程调度".into(),
+        );
+    }
     let mut out = String::from(C_RUNTIME);
     for function in &checked.program.functions {
         out.push_str(&function_signature(function, checked));
@@ -149,6 +159,7 @@ impl CEmitter<'_> {
                     ),
                 );
             }
+            Stmt::Import { .. } => {}
             Stmt::Assign {
                 target, op, value, ..
             } => {
@@ -180,6 +191,11 @@ impl CEmitter<'_> {
                             depth,
                             &format!("(*{}) {operator} {rhs};", c_ident(ref_id)),
                         );
+                    }
+                    AssignTarget::Member { name, .. } => {
+                        return Err(format!(
+                            "`server.{name}`（sylva.http）仅支持默认 Rust 后端；可选 C11 后端不支持 HTTP 服务器"
+                        ));
                     }
                 }
             }
@@ -370,6 +386,18 @@ fn emit_expr(expression: &Expr, checked: &CheckedProgram) -> Result<String, Stri
         ExprKind::TensorLiteral(_) | ExprKind::Transpose { .. } => {
             Err("内部错误：C 后端不支持 Tensor".into())
         }
+        ExprKind::Arg { .. } => {
+            Err("关键字参数（name=value）仅支持默认 Rust 后端的 sylva.http 内建；可选 C11 后端不支持".into())
+        }
+        ExprKind::Member { name, .. } => Err(format!(
+            "成员访问 `.{name}`（sylva.http）仅支持默认 Rust 后端；可选 C11 后端不支持 HTTP 服务器"
+        )),
+        ExprKind::MethodCall { name, .. } => Err(format!(
+            "方法调用 `.{name}(...)`（sylva.http）仅支持默认 Rust 后端；可选 C11 后端不支持 HTTP 服务器"
+        )),
+        ExprKind::Call { name, args } if crate::semantic::is_task_builtin(name) => Err(format!(
+            "协程内建 `{name}(...)` 仅支持默认 Rust 后端；可选 C11 后端不支持协程调度"
+        )),
         ExprKind::Call { name, args } if name == "print" => emit_print(args, checked),
         ExprKind::Call { name, args } if matches!(name.as_str(), "to_f32" | "to_f64") => {
             let target = if name == "to_f32" {
@@ -557,6 +585,14 @@ fn format_piece(
         Type::Void => Err("内部错误：不能格式化 void".into()),
         Type::Ref { .. } => Err("内部错误：不能格式化引用".into()),
         Type::Tensor { .. } => Err("内部错误：C 后端不支持格式化 Tensor".into()),
+        Type::Task { .. }
+        | Type::Request
+        | Type::Response
+        | Type::Server
+        | Type::Handler
+        | Type::Never => Err(format!(
+            "C 后端不支持格式化或使用类型 {ty}；协程与 sylva.http 仅支持默认 Rust 后端"
+        )),
     }
 }
 
@@ -615,6 +651,12 @@ fn c_type(ty: &Type) -> String {
         Type::String => "const char *".into(),
         Type::Void => "void".into(),
         Type::Tensor { .. } => "SV_TENSOR_UNSUPPORTED".into(),
+        Type::Task { .. }
+        | Type::Request
+        | Type::Response
+        | Type::Server
+        | Type::Handler
+        | Type::Never => "SV_HTTP_UNSUPPORTED".into(),
         Type::Ref { mutable, inner } => {
             if *mutable {
                 format!("{} *", c_type(inner))

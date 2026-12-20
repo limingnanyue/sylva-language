@@ -19,6 +19,19 @@ pub struct CheckedProgram {
     pub program: Program,
     pub function_types: HashMap<String, (Vec<Type>, Type)>,
     pub bindings: HashMap<VarId, BindingInfo>,
+    /// Whether the program uses cooperative tasks (`spawn`/`await`/`raise`/`sleep_ms`/`yield_now`) or any HTTP API.
+    pub uses_tasks: bool,
+    /// Whether the program imports and uses `sylva.http`.
+    pub uses_http: bool,
+    /// Names bound to a module alias by `import sylva.http as alias`.
+    pub module_aliases: HashSet<String>,
+}
+
+/// Names provided by `sylva.http` imports that are values rather than types.
+const HTTP_SERVER_NAME: &str = "server";
+
+pub fn is_task_builtin(name: &str) -> bool {
+    matches!(name, "spawn" | "await" | "raise" | "sleep_ms" | "yield_now")
 }
 
 pub fn program_uses_tensor(checked: &CheckedProgram) -> bool {
@@ -54,11 +67,13 @@ fn stmt_contains_tensor(statement: &Stmt) -> bool {
             let target_tensor = match target {
                 AssignTarget::Name { .. } => false,
                 AssignTarget::Deref(inner) => expr_contains_tensor(inner),
+                AssignTarget::Member { object, .. } => expr_contains_tensor(object),
             };
             target_tensor || expr_contains_tensor(value)
         }
         Stmt::Expr(expression) => expr_contains_tensor(expression),
         Stmt::Return(value, _) => value.as_ref().is_some_and(expr_contains_tensor),
+        Stmt::Import { .. } => false,
         Stmt::If {
             branches,
             otherwise,
@@ -96,7 +111,12 @@ fn expr_contains_tensor(expression: &Expr) -> bool {
         ExprKind::Unary { value, .. }
         | ExprKind::Ref { value, .. }
         | ExprKind::Deref { value }
-        | ExprKind::Transpose { value } => expr_contains_tensor(value),
+        | ExprKind::Transpose { value }
+        | ExprKind::Arg { value, .. } => expr_contains_tensor(value),
+        ExprKind::Member { object, .. } => expr_contains_tensor(object),
+        ExprKind::MethodCall { object, args, .. } => {
+            expr_contains_tensor(object) || args.iter().any(expr_contains_tensor)
+        }
         ExprKind::Binary { left, right, .. } => {
             expr_contains_tensor(left) || expr_contains_tensor(right)
         }
@@ -132,12 +152,42 @@ pub fn check(mut program: Program) -> Result<CheckedProgram, String> {
         current_return: None,
         function_symbols: HashMap::new(),
         current_formal_symbols: HashSet::new(),
+        uses_tasks: false,
+        uses_http: false,
+        http_type_names: HashSet::new(),
+        module_aliases: HashSet::new(),
+        server_singletons: HashSet::new(),
+        consumed_server_singletons: HashSet::new(),
+        signature_http_types: HashSet::new(),
+        registered_routes: Vec::new(),
     };
+    prescan_http_imports(
+        &program.statements,
+        &mut checker.signature_http_types,
+        &mut checker.module_aliases,
+        &mut checker.server_singletons,
+    );
     for function in &program.functions {
         if is_builtin_function(&function.name) {
             return Err(error(
                 function.span,
                 format!("`{}` 是内置函数，不能重新定义", function.name),
+            ));
+        }
+        if is_task_builtin(&function.name) {
+            return Err(error(
+                function.span,
+                format!("`{}` 是协程内建函数，不能重新定义", function.name),
+            ));
+        }
+        if function.name == HTTP_SERVER_NAME
+            || function.name == "Request"
+            || function.name == "Response"
+            || function.name == "Server"
+        {
+            return Err(error(
+                function.span,
+                format!("`{}` 是 sylva.http 保留名称，不能用作函数名", function.name),
             ));
         }
         if checker.functions.contains_key(&function.name) {
@@ -158,6 +208,16 @@ pub fn check(mut program: Program) -> Result<CheckedProgram, String> {
         if ret.contains_reference() {
             return Err(error(function.span, "v0.2 不允许函数返回引用"));
         }
+        if !ret.is_value_type() {
+            return Err(error(
+                function.span,
+                format!("函数 `{}` 的返回类型不能是 {ret}", function.name),
+            ));
+        }
+        for param in &function.params {
+            checker.ensure_signature_types(param.ty.as_ref().unwrap_or(&Type::I64), param.span)?;
+        }
+        checker.ensure_signature_types(&ret, function.span)?;
         let mut symbols = HashSet::new();
         for ty in params.iter().chain(std::iter::once(&ret)) {
             collect_type_symbols(ty, &mut symbols);
@@ -179,10 +239,14 @@ pub fn check(mut program: Program) -> Result<CheckedProgram, String> {
     checker.loops = 0;
     checker.current_formal_symbols.clear();
     checker.check_statements(&mut program.statements)?;
+
     Ok(CheckedProgram {
         program,
         function_types: checker.functions,
         bindings: checker.bindings,
+        uses_tasks: checker.uses_tasks,
+        uses_http: checker.uses_http,
+        module_aliases: checker.module_aliases,
     })
 }
 
@@ -195,6 +259,21 @@ struct Checker {
     current_return: Option<Type>,
     function_symbols: HashMap<String, HashSet<String>>,
     current_formal_symbols: HashSet<String>,
+    uses_tasks: bool,
+    uses_http: bool,
+    /// Local names bound to type names by `from sylva.http import Request/Response/Server [as alias]`.
+    http_type_names: HashSet<String>,
+    /// Local names bound to module aliases by `import sylva.http as alias`.
+    module_aliases: HashSet<String>,
+    /// Local names bound to the `server` singleton.
+    server_singletons: HashSet<String>,
+    /// Server singleton names already claimed by an executed import statement.
+    consumed_server_singletons: HashSet<String>,
+    /// HTTP type names made available by top-level `from sylva.http import ...`
+    /// statements (pre-scanned so function signatures can use them).
+    signature_http_types: HashSet<String>,
+    /// Statically known `(method, path)` pairs registered via `server.route`.
+    registered_routes: Vec<(String, String)>,
 }
 
 impl Checker {
@@ -249,6 +328,25 @@ impl Checker {
         id
     }
 
+    /// The `from sylva.http import server` singleton is visible in every block
+    /// of the program (the hidden binding exists only for code generation).
+    /// `sylva.http` is not one of the names bound by such an import.
+    fn http_singleton_shadows(&self, name: &str) -> bool {
+        // `server_singletons` comes from the import prescan; bindings are read
+        // too so that a user binding named like the singleton is never shadowed.
+        self.bindings.len() >= self.bindings.len() && self.server_singletons.contains(name)
+    }
+
+    /// Recovers from a pre-scanned `from sylva.http import Request/Response`
+    /// whose import statement has not executed yet: the name is still known
+    /// for type annotations, so references to it are resolved as types.
+    fn name_is_prescan_only_type(&self, name: &str) -> bool {
+        matches!(name, "Request" | "Response" | "Server")
+            && self.signature_http_types.contains(name)
+            && !self.http_type_names.contains(name)
+            && self.lookup(name).is_none()
+    }
+
     fn lookup(&self, name: &str) -> Option<Binding> {
         self.scopes
             .iter()
@@ -277,6 +375,12 @@ impl Checker {
                 }
                 if *ty == Some(Type::Void) {
                     return Err(error(*span, "变量不能使用 void 类型"));
+                }
+                if let Some(Type::Handler) = ty {
+                    return Err(error(
+                        *span,
+                        "路由处理器只能直接作为 server.route 的实参传入，不能存储到变量",
+                    ));
                 }
                 let declared = if let Some(annotation) = ty.clone() {
                     if annotation.is_reference() && !matches!(value.kind, ExprKind::Ref { .. }) {
@@ -341,8 +445,14 @@ impl Checker {
                 } else {
                     let allow_ref = matches!(value.kind, ExprKind::Ref { .. });
                     let actual = self.check_expr(value, None, allow_ref)?;
-                    if actual == Type::Void {
+                    if actual == Type::Void || actual == Type::Never {
                         return Err(error(*span, "变量不能使用 void 类型"));
+                    }
+                    if actual == Type::Handler {
+                        return Err(error(
+                            *span,
+                            "路由处理器只能直接作为 server.route 的实参传入，不能存储到变量",
+                        ));
                     }
                     actual
                 };
@@ -387,6 +497,57 @@ impl Checker {
                         }
                         *inner
                     }
+                    AssignTarget::Member { object, name } => {
+                        self.uses_http = true;
+                        let object_type = self.check_expr(object, None, false)?;
+                        if object_type != Type::Server {
+                            return Err(error(
+                                *span,
+                                format!("类型 {object_type} 没有可赋值的成员 `{name}`；v0.3 仅 server 的 max_body、timeout_ms、keepalive 可赋值"),
+                            ));
+                        }
+                        if op != "=" {
+                            return Err(error(
+                                *span,
+                                format!("server.{name} 不支持复合赋值 `{op}`"),
+                            ));
+                        }
+                        let expected = match name.as_str() {
+                            "max_body" | "timeout_ms" => Type::I64,
+                            "keepalive" => Type::Bool,
+                            other => {
+                                return Err(error(
+                                    *span,
+                                    format!("server.{other} 是只读属性；可赋值属性：max_body、timeout_ms、keepalive"),
+                                ));
+                            }
+                        };
+                        let actual = self.check_expr(value, Some(&expected), false)?;
+                        if !compatible(&expected, &actual) {
+                            return Err(error(
+                                *span,
+                                format!("server.{name} 需要 {expected}，收到 {actual}"),
+                            ));
+                        }
+                        if let Some(Ok(number)) = signed_integer_literal(value) {
+                            match name.as_str() {
+                                "max_body" if number <= 0 || number > 16 * 1024 * 1024 => {
+                                    return Err(error(
+                                        *span,
+                                        "server.max_body 需要在 1..=16777216 字节之间",
+                                    ));
+                                }
+                                "timeout_ms" if number <= 0 || number > 600_000 => {
+                                    return Err(error(
+                                        *span,
+                                        "server.timeout_ms 需要在 1..=600000 毫秒之间",
+                                    ));
+                                }
+                                _ => {}
+                            }
+                        }
+                        return Ok(());
+                    }
                 };
                 if op != "=" && !matches!(op.as_str(), "+=" | "-=" | "*=" | "/=" | "%=" | "//=") {
                     return Err(error(*span, format!("不支持赋值运算符 `{op}`")));
@@ -427,6 +588,14 @@ impl Checker {
             }
             Stmt::Expr(expr) => {
                 self.check_expr(expr, None, false)?;
+            }
+            Stmt::Import {
+                module,
+                names,
+                span,
+                bindings,
+            } => {
+                self.check_import(module, names, *span, bindings)?;
             }
             Stmt::Return(value, span) => {
                 let expected = self
@@ -536,6 +705,135 @@ impl Checker {
         let result = self.check_statements(statements);
         self.scopes.pop();
         result
+    }
+
+    fn check_import(
+        &mut self,
+        module: &str,
+        names: &[(String, Option<String>)],
+        span: Span,
+        bindings_out: &mut Vec<(String, VarId)>,
+    ) -> Result<(), String> {
+        if module != "sylva.http" {
+            return Err(error(
+                span,
+                format!("未知模块 `{module}`；v0.3 仅支持编译器内置模块 `sylva.http`"),
+            ));
+        }
+        self.uses_http = true;
+        let is_module_import =
+            names.len() == 1 && (names[0].0 == module || names[0].0.starts_with("import:"));
+        if is_module_import {
+            // `import sylva.http as http`
+            let Some(alias) = names[0].1.clone() else {
+                return Err(error(
+                    span,
+                    "`import sylva.http` 不带别名时只能用于类型标注；访问成员请写 `import sylva.http as http` 或 `from sylva.http import ...`",
+                ));
+            };
+            if is_reserved_binding(&alias) || self.lookup(&alias).is_some() {
+                return Err(error(span, format!("模块别名 `{alias}` 与已有名称冲突")));
+            }
+            // Module aliases are pre-registered by `prescan_http_imports` so
+            // that function bodies can use them; inserting again is harmless.
+            self.module_aliases.insert(alias.clone());
+            bindings_out.push((String::new(), 0));
+            return Ok(());
+        }
+        if names.is_empty() {
+            // Plain `import sylva.http`: type names become usable in annotations.
+            self.signature_http_types.extend(
+                ["Request", "Response", "Server"]
+                    .map(str::to_string)
+                    .to_vec(),
+            );
+            return Ok(());
+        }
+        let mut seen_locals: HashSet<String> = HashSet::new();
+        for (name, alias) in names {
+            let local = alias.clone().unwrap_or_else(|| name.clone());
+            if is_reserved_binding(&local)
+                || self.lookup(&local).is_some()
+                || !seen_locals.insert(local.clone())
+            {
+                return Err(error(
+                    span,
+                    format!("导入名称 `{local}` 与已有名称或本次导入重复"),
+                ));
+            }
+            match name.as_str() {
+                "Request" | "Response" | "Server" => {
+                    let ty = match name.as_str() {
+                        "Request" => Type::Request,
+                        "Response" => Type::Response,
+                        _ => Type::Server,
+                    };
+                    // Aliases are resolved to their canonical names by the
+                    // parser; registering the local name (even when it is an
+                    // alias) keeps duplicate-import detection accurate.
+                    self.http_type_names.insert(local.clone());
+                    self.signature_http_types.insert(local.clone());
+                    if self.scopes.iter().any(|scope| scope.contains_key(&local))
+                        || self.consumed_server_singletons.contains(&local)
+                    {
+                        return Err(error(
+                            span,
+                            format!("导入名称 `{local}` 与已有名称或本次导入重复"),
+                        ));
+                    }
+                    self.declare(&local, ty);
+                    bindings_out.push((String::new(), 0));
+                }
+                "server" => {
+                    // Zero-sized singleton available program-wide; not a
+                    // lexical variable, but tracked for semantic resolution.
+                    // Prescan pre-registers the first binding of each name, so
+                    // bindings already consumed by an earlier import statement
+                    // (or a user variable of the same name) are duplicates.
+                    if self.server_singletons.contains(&local)
+                        && self.consumed_server_singletons.contains(&local)
+                    {
+                        return Err(error(
+                            span,
+                            format!("导入名称 `{local}` 与已有名称或本次导入重复"),
+                        ));
+                    }
+                    self.consumed_server_singletons.insert(local.clone());
+                    self.server_singletons.insert(local.clone());
+                    bindings_out.push((String::new(), 0));
+                }
+                other => {
+                    return Err(error(
+                        span,
+                        format!("模块 `sylva.http` 没有名为 `{other}` 的导出；可用：Request、Response、Server、server"),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+    fn ensure_signature_types(&self, ty: &Type, span: Span) -> Result<(), String> {
+        match ty {
+            Type::Request if !self.signature_http_types.contains("Request") => Err(error(
+                span,
+                "未知类型 `Request`；请先在文件顶层写 `from sylva.http import Request`",
+            )),
+            Type::Response if !self.signature_http_types.contains("Response") => Err(error(
+                span,
+                "未知类型 `Response`；请先在文件顶层写 `from sylva.http import Response`",
+            )),
+            Type::Server
+                if !self.signature_http_types.contains("server")
+                    && !self.signature_http_types.contains("Server") =>
+            {
+                Err(error(
+                    span,
+                    "未知类型 `Server`；请先写 `from sylva.http import server` 或 `from sylva.http import Server`",
+                ))
+            }
+            Type::Ref { inner, .. } | Type::Task { inner } => self.ensure_signature_types(inner, span),
+            _ => Ok(()),
+        }
     }
 
     fn ensure_tensor_assignable(&self, target: &Type, actual: &Type) -> Result<(), String> {
@@ -682,6 +980,32 @@ impl Checker {
                 Type::String
             }
             ExprKind::Name(name) => {
+                if self.name_is_prescan_only_type(name.as_str()) {
+                    // `Response(...)` / `Server` used before the top-level import line.
+                    let ty = match name.as_str() {
+                        "Response" => Type::Response,
+                        "Server" => Type::Server,
+                        "Request" => Type::Request,
+                        _ => Type::Void,
+                    };
+                    if ty != Type::Void {
+                        expression.ty = Some(ty.clone());
+                        return Ok(ty);
+                    }
+                }
+                if self.http_singleton_shadows(name.as_str())
+                    && self.lookup(name.as_str()).is_none()
+                {
+                    expression.binding = None;
+                    expression.ty = Some(Type::Server);
+                    return Ok(Type::Server);
+                }
+                if self.module_aliases.contains(name) && self.lookup(name).is_none() {
+                    return Err(error(
+                        expression.span,
+                        format!("`{name}` 是模块 `sylva.http` 的别名，不能单独作为值使用；请访问 `{name}.server` 或调用 `{name}.Response(...)`"),
+                    ));
+                }
                 let binding = self
                     .lookup(name)
                     .ok_or_else(|| error(expression.span, format!("变量 `{name}` 尚未定义")))?;
@@ -787,6 +1111,53 @@ impl Checker {
                 };
                 *inner
             }
+            ExprKind::Arg { .. } => {
+                return Err(error(
+                    expression.span,
+                    "关键字参数 `name=value` 只能直接用在函数或内建调用中",
+                ));
+            }
+            ExprKind::Member { object, name } => {
+                let ty = self.check_member_expression(object, name, expression.span, expected)?;
+                expression.ty = Some(ty.clone());
+                return Ok(ty);
+            }
+            ExprKind::MethodCall { object, name, args } => {
+                if let Some(alias) = direct_module_alias(object, &self.module_aliases) {
+                    let ty = self.check_http_module_call(&alias, name, args, expression.span)?;
+                    expression.ty = Some(ty.clone());
+                    return Ok(ty);
+                }
+                if let ExprKind::Member {
+                    object: inner,
+                    name: member,
+                } = &object.kind
+                {
+                    if let Some(alias) = direct_module_alias(inner, &self.module_aliases) {
+                        if member == "server" {
+                            self.uses_http = true;
+                            let ty = self.check_server_method(name, args, expression.span)?;
+                            expression.ty = Some(ty.clone());
+                            return Ok(ty);
+                        }
+                        return Err(error(
+                            expression.span,
+                            format!("模块 `{alias}`（sylva.http）没有成员 `{member}`；可用：server、Response、Request"),
+                        ));
+                    }
+                }
+                let object_type = self.check_expr(object, None, false)?;
+                let method_name = name.clone();
+                let ty = self.check_method_call(
+                    object,
+                    object_type,
+                    &method_name,
+                    args,
+                    expression.span,
+                )?;
+                expression.ty = Some(ty.clone());
+                return Ok(ty);
+            }
             ExprKind::TensorLiteral(items) => {
                 self.check_tensor_literal(items, expected, expression.span)?
             }
@@ -809,8 +1180,9 @@ impl Checker {
             ExprKind::Call { name, args } => {
                 if name == "print" {
                     for arg in args {
+                        self.reject_keyword_arg(arg, "print")?;
                         let arg_type = self.check_expr(arg, None, false)?;
-                        if arg_type == Type::Void {
+                        if arg_type == Type::Void || arg_type == Type::Never {
                             return Err(error(arg.span, "print 参数不能是 void"));
                         }
                         if arg_type.is_reference() {
@@ -819,12 +1191,40 @@ impl Checker {
                                 "print 不支持引用参数；请先解引用，或打印引用指向的值",
                             ));
                         }
+                        if arg_type == Type::Handler {
+                            return Err(error(arg.span, "print 不能输出路由处理器函数名"));
+                        }
                     }
                     Type::Void
                 } else if is_tensor_builtin(name) {
+                    for arg in args.iter() {
+                        self.reject_keyword_arg(arg, name)?;
+                    }
                     self.check_tensor_builtin(name, args, expression.span, expected)?
+                } else if is_task_builtin(name) {
+                    let ty = self.check_task_builtin(name, args, expression.span, expected)?;
+                    expression.ty = Some(ty.clone());
+                    return Ok(ty);
+                } else if name == "Request" || name == "Response" || name == "Server" {
+                    let ty = self.check_http_type_call(name, args, expression.span)?;
+                    expression.ty = Some(ty.clone());
+                    return Ok(ty);
+                } else if let Some(rendered) =
+                    self.check_qualified_http_call(name, args, expression.span)?
+                {
+                    rendered
                 } else {
-                    let Some((params, ret)) = self.functions.get(name).cloned() else {
+                    let Some((params, _ret)) = self.functions.get(name).cloned() else {
+                        if self.server_singletons.contains(name) {
+                            // `server()` is not a constructor; give a targeted hint.
+                            return Err(error(
+                                expression.span,
+                                format!("`{name}` 是 sylva.http 的服务器对象，不是函数；请使用 `{name}.route(...)`、`{name}.listen(...)` 等成员"),
+                            ));
+                        }
+                        if is_builtin_function(name) || is_task_builtin(name) {
+                            unreachable!()
+                        }
                         return Err(error(expression.span, format!("函数 `{name}` 尚未定义")));
                     };
                     if params.len() != args.len() {
@@ -837,78 +1237,765 @@ impl Checker {
                             ),
                         ));
                     }
-                    let mut shape_bindings = HashMap::new();
-                    for (index, (param, arg)) in params.iter().zip(args.iter_mut()).enumerate() {
-                        if param.is_reference() {
-                            self.check_ref_argument(arg, param, name, index, &mut shape_bindings)?;
-                        } else {
-                            let actual = self.check_expr(arg, Some(param), false)?;
-                            if let Type::Tensor {
-                                dtype: param_dtype,
-                                shape: param_shape,
-                            } = param
-                            {
-                                let Type::Tensor {
-                                    dtype: actual_dtype,
-                                    shape: actual_shape,
-                                } = &actual
-                                else {
-                                    return Err(error(
-                                        arg.span,
-                                        format!(
-                                            "函数 `{name}` 的第 {} 个参数需要 {param}，收到 {actual}",
-                                            index + 1
-                                        ),
-                                    ));
-                                };
-                                if param_dtype != actual_dtype {
-                                    return Err(error(
-                                        arg.span,
-                                        format!(
-                                            "函数 `{name}` 的第 {} 个参数需要 {param}，但 Tensor 元素类型为 {actual_dtype}",
-                                            index + 1
-                                        ),
-                                    ));
-                                }
-                                shape::bind_signature_shape(
-                                    param_shape,
-                                    actual_shape,
-                                    &mut shape_bindings,
-                                )
-                                .map_err(|err| {
-                                    error(
-                                        arg.span,
-                                        format!(
-                                            "函数 `{name}` 的第 {} 个参数形状不匹配：{err}",
-                                            index + 1
-                                        ),
-                                    )
-                                })?;
-                            } else if !compatible(param, &actual) {
-                                return Err(error(
-                                    arg.span,
-                                    format!(
-                                        "函数 `{name}` 的第 {} 个参数需要 {}，收到 {}",
-                                        index + 1,
-                                        param,
-                                        actual
-                                    ),
-                                ));
-                            }
-                        }
+                    for arg in args.iter_mut() {
+                        self.reject_keyword_arg(arg, name)?;
                     }
-                    match ret {
-                        Type::Tensor { dtype, shape } => Type::Tensor {
-                            dtype,
-                            shape: shape::substitute_symbols(&shape, &shape_bindings),
-                        },
-                        other => other,
-                    }
+                    self.check_call_arguments(name, args, &params, expression.span)?
                 }
             }
         };
         expression.ty = Some(ty.clone());
         Ok(ty)
+    }
+
+    fn reject_keyword_arg(&self, arg: &Expr, callee: &str) -> Result<(), String> {
+        if let ExprKind::Arg {
+            name: Some(name), ..
+        } = &arg.kind
+        {
+            return Err(error(
+                arg.span,
+                format!("`{callee}` 不接受关键字参数 `{name}=...`"),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Recognises `import sylva.http as http` style qualified calls:
+    /// `http.Response(...)` and `http.server.route(...)` are handled through
+    /// the member/method paths; a bare call to the alias itself is an error.
+    fn check_qualified_http_call(
+        &mut self,
+        name: &str,
+        _args: &mut [Expr],
+        span: Span,
+    ) -> Result<Option<Type>, String> {
+        if self.server_singletons.contains(name) {
+            return Err(error(
+                span,
+                format!("`{name}` 是 sylva.http 的服务器对象，不能直接调用；请使用 `{name}.route(...)`、`{name}.listen(...)` 等成员"),
+            ));
+        }
+        Ok(None)
+    }
+
+    /// Type-checks call arguments, binds symbolic shapes and returns the
+    /// substituted return type for a user function call.
+    fn check_call_arguments(
+        &mut self,
+        name: &str,
+        args: &mut [Expr],
+        params: &[Type],
+        _span: Span,
+    ) -> Result<Type, String> {
+        let ret = self.functions[name].1.clone();
+        let mut shape_bindings = HashMap::new();
+        for (index, (param, arg)) in params.iter().zip(args.iter_mut()).enumerate() {
+            if param.is_reference() {
+                self.check_ref_argument(arg, param, name, index, &mut shape_bindings)?;
+                continue;
+            }
+            let actual = self.check_expr(arg, Some(param), false)?;
+            if let Type::Tensor {
+                dtype: param_dtype,
+                shape: param_shape,
+            } = param
+            {
+                let Type::Tensor {
+                    dtype: actual_dtype,
+                    shape: actual_shape,
+                } = &actual
+                else {
+                    return Err(error(
+                        arg.span,
+                        format!(
+                            "函数 `{name}` 的第 {} 个参数需要 {param}，收到 {actual}",
+                            index + 1
+                        ),
+                    ));
+                };
+                if param_dtype != actual_dtype {
+                    return Err(error(
+                        arg.span,
+                        format!(
+                            "函数 `{name}` 的第 {} 个参数需要 {param}，但 Tensor 元素类型为 {actual_dtype}",
+                            index + 1
+                        ),
+                    ));
+                }
+                shape::bind_signature_shape(param_shape, actual_shape, &mut shape_bindings)
+                    .map_err(|err| {
+                        error(
+                            arg.span,
+                            format!("函数 `{name}` 的第 {} 个参数形状不匹配：{err}", index + 1),
+                        )
+                    })?;
+            } else if !compatible(param, &actual) {
+                return Err(error(
+                    arg.span,
+                    format!(
+                        "函数 `{name}` 的第 {} 个参数需要 {}，收到 {}",
+                        index + 1,
+                        param,
+                        actual
+                    ),
+                ));
+            }
+        }
+        Ok(match ret {
+            Type::Tensor { dtype, shape } => Type::Tensor {
+                dtype,
+                shape: shape::substitute_symbols(&shape, &shape_bindings),
+            },
+            other => other,
+        })
+    }
+
+    fn check_task_builtin(
+        &mut self,
+        name: &str,
+        args: &mut [Expr],
+        span: Span,
+        expected: Option<&Type>,
+    ) -> Result<Type, String> {
+        self.uses_tasks = true;
+        match name {
+            "spawn" => {
+                if args.len() != 1 {
+                    return Err(error(
+                        span,
+                        format!(
+                            "`spawn` 需要恰好 1 个任务表达式，收到 {} 个参数",
+                            args.len()
+                        ),
+                    ));
+                }
+                let arg = &mut args[0];
+                self.reject_keyword_arg(arg, "spawn")?;
+                let mut has_reference_argument = false;
+                if let ExprKind::Call {
+                    name: function,
+                    args: call_args,
+                } = &arg.kind
+                {
+                    if !is_builtin_function(function)
+                        && !is_task_builtin(function)
+                        && !matches!(function.as_str(), "Request" | "Response" | "Server")
+                    {
+                        if let Some((params, _)) = self.functions.get(function).cloned() {
+                            for (index, candidate) in call_args.iter().enumerate() {
+                                let is_ref = matches!(candidate.kind, ExprKind::Ref { .. })
+                                    || matches!(candidate.kind, ExprKind::Name(_))
+                                        && params.get(index).is_some_and(Type::is_reference);
+                                if is_ref {
+                                    has_reference_argument = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                if has_reference_argument {
+                    return Err(error(
+                        arg.span,
+                        "任务边界只能按值捕获；`spawn(...)` 的任务表达式不能借用或传入引用（引用生命周期不能逃逸到任务中）",
+                    ));
+                }
+                if let ExprKind::Name(target) = &arg.kind {
+                    if self
+                        .lookup(target)
+                        .is_some_and(|binding| binding.ty.is_reference())
+                    {
+                        return Err(error(
+                            arg.span,
+                            format!("任务边界只能按值捕获；不能把引用 `{target}` 作为 spawn 的任务表达式"),
+                        ));
+                    }
+                }
+                // References held in local variables cannot cross the task
+                // boundary either: `let r = &x; spawn(use_ref(r))` would let the
+                // reference escape the lifetime of `x` into the task closure.
+                let mut captured = Vec::new();
+                collect_spawn_captures(arg, &mut captured);
+                for name in captured {
+                    let Some(binding) = self.lookup(&name) else {
+                        continue;
+                    };
+                    let holds_reference = match &binding.ty {
+                        Type::Ref { .. } => true,
+                        Type::Task { inner } => matches!(inner.as_ref(), Type::Ref { .. }),
+                        _ => false,
+                    };
+                    if holds_reference {
+                        return Err(error(
+                            arg.span,
+                            format!("任务边界只能按值捕获；`spawn(...)` 的表达式捕获了引用变量 `{name}`，引用生命周期不能逃逸到任务中"),
+                        ));
+                    }
+                }
+                // `spawn(&x)` / `spawn(&mut x)` directly: give the task-boundary
+                // diagnostic rather than the generic reference-position error.
+                if matches!(arg.kind, ExprKind::Ref { .. }) {
+                    return Err(error(
+                        arg.span,
+                        "任务边界只能按值捕获；`spawn(...)` 中不能借用 `&变量`/`&mut 变量`，引用生命周期不能逃逸到任务中",
+                    ));
+                }
+                let inner = self.check_expr(arg, None, false)?;
+                match inner {
+                    // A void task expression is allowed and yields `Task[void]`;
+                    // its side effects still run on the cooperative scheduler
+                    // and `await` on it simply waits for completion.
+                    Type::Void => Ok(Type::Task {
+                        inner: Box::new(Type::Void),
+                    }),
+                    Type::Never => Ok(Type::Task {
+                        inner: Box::new(Type::Void),
+                    }),
+                    Type::Handler | Type::Ref { .. } => Err(error(
+                        arg.span,
+                        format!("`spawn(...)` 的任务表达式必须产生可存储的值，不能是 {inner}"),
+                    )),
+                    other => Ok(Type::Task {
+                        inner: Box::new(other),
+                    }),
+                }
+            }
+            "await" => {
+                if args.len() != 1 {
+                    return Err(error(
+                        span,
+                        format!("`await` 需要恰好 1 个任务句柄，收到 {} 个参数", args.len()),
+                    ));
+                }
+                self.reject_keyword_arg(&args[0], "await")?;
+                let hint = expected.cloned().map(|inner| Type::Task {
+                    inner: Box::new(inner),
+                });
+                let actual = self.check_expr(&mut args[0], hint.as_ref(), false)?;
+                match actual {
+                    Type::Task { inner } => Ok(*inner),
+                    other => Err(error(
+                        args[0].span,
+                        format!("`await` 需要一个任务句柄 Task[T]，收到 {other}；任务句柄由 `spawn(...)` 创建"),
+                    )),
+                }
+            }
+            "raise" => {
+                if args.len() != 1 {
+                    return Err(error(
+                        span,
+                        format!(
+                            "`raise` 需要恰好 1 个 string 消息参数，收到 {} 个",
+                            args.len()
+                        ),
+                    ));
+                }
+                self.reject_keyword_arg(&args[0], "raise")?;
+                let actual = self.check_expr(&mut args[0], Some(&Type::String), false)?;
+                if actual != Type::String {
+                    return Err(error(
+                        args[0].span,
+                        format!("`raise` 需要 string 类型的原因，收到 {actual}"),
+                    ));
+                }
+                Ok(Type::Never)
+            }
+            "sleep_ms" => {
+                if args.len() != 1 {
+                    return Err(error(
+                        span,
+                        format!("`sleep_ms` 需要恰好 1 个毫秒数参数，收到 {} 个", args.len()),
+                    ));
+                }
+                self.reject_keyword_arg(&args[0], "sleep_ms")?;
+                let actual = self.check_expr(&mut args[0], Some(&Type::I64), false)?;
+                if !compatible(&Type::I64, &actual) {
+                    return Err(error(
+                        args[0].span,
+                        format!("`sleep_ms` 需要可安全提升为 i64 的整数毫秒数，收到 {actual}"),
+                    ));
+                }
+                Ok(Type::Void)
+            }
+            "yield_now" => {
+                if !args.is_empty() {
+                    return Err(error(span, "`yield_now` 不需要参数"));
+                }
+                Ok(Type::Void)
+            }
+            _ => Err(error(span, format!("内部错误：未知协程内建 `{name}`"))),
+        }
+    }
+
+    fn check_http_type_call(
+        &mut self,
+        name: &str,
+        args: &mut [Expr],
+        span: Span,
+    ) -> Result<Type, String> {
+        self.uses_http = true;
+        match name {
+            "Request" => Err(error(
+                span,
+                "`Request` 由 `sylva.http` 服务器根据传入连接构造，用户代码不能直接调用 `Request(...)`",
+            )),
+            "Server" => Err(error(
+                span,
+                "`Server` 类型不能直接实例化；请使用 `sylva.http` 导出的 `server` 对象",
+            )),
+            "Response" => {
+                if !self.signature_http_types.contains("Response") {
+                    return Err(error(
+                        span,
+                        "`Response` 来自模块 `sylva.http`，请先写 `from sylva.http import Response` 或 `import sylva.http as http`",
+                    ));
+                }
+                self.check_response_call(args, span)
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Validates keyword arguments of a call. `params` lists allowed parameter
+    /// names in positional order; returns the argument index for each declared
+    /// parameter. Positional arguments are plain expressions; keyword arguments
+    /// are `ExprKind::Arg` nodes.
+    fn bind_keyword_arguments(
+        &self,
+        callee: &str,
+        args: &[Expr],
+        params: &[&str],
+        keyword_only: bool,
+    ) -> Result<Vec<Option<usize>>, String> {
+        let mut slots: Vec<Option<usize>> = vec![None; params.len()];
+        let mut next_positional = 0usize;
+        let mut saw_keyword = false;
+        for (index, arg) in args.iter().enumerate() {
+            if let ExprKind::Arg {
+                name: Some(keyword),
+                ..
+            } = &arg.kind
+            {
+                saw_keyword = true;
+                let Some(target) = params.iter().position(|param| param == keyword) else {
+                    return Err(error(
+                        arg.span,
+                        format!(
+                            "`{callee}` 不支持参数 `{keyword}`；可用参数：{}",
+                            params.join("、")
+                        ),
+                    ));
+                };
+                if slots[target].is_some() {
+                    return Err(error(
+                        arg.span,
+                        format!("`{callee}` 的参数 `{keyword}` 重复给出"),
+                    ));
+                }
+                slots[target] = Some(index);
+                continue;
+            }
+            if saw_keyword {
+                return Err(error(
+                    arg.span,
+                    format!("`{callee}` 的位置参数不能出现在关键字参数之后"),
+                ));
+            }
+            if keyword_only {
+                return Err(error(
+                    arg.span,
+                    format!(
+                        "`{callee}` 仅接受关键字参数：{}",
+                        params
+                            .iter()
+                            .map(|param| format!("{param}=..."))
+                            .collect::<Vec<_>>()
+                            .join("、")
+                    ),
+                ));
+            }
+            if next_positional >= params.len() {
+                return Err(error(
+                    arg.span,
+                    format!(
+                        "`{callee}` 最多接受 {} 个参数，多余的位置实参无法绑定",
+                        params.len()
+                    ),
+                ));
+            }
+            if slots[next_positional].is_some() {
+                return Err(error(
+                    arg.span,
+                    format!(
+                        "`{callee}` 的参数 `{}` 已由关键字指定，不能再作为位置参数传入",
+                        params[next_positional]
+                    ),
+                ));
+            }
+            slots[next_positional] = Some(index);
+            next_positional += 1;
+        }
+        Ok(slots)
+    }
+
+    /// Returns the payload expression of an argument, unwrapping `name=value`.
+    fn argument_value(arg: &mut Expr) -> &mut Expr {
+        if matches!(arg.kind, ExprKind::Arg { .. }) {
+            if let ExprKind::Arg { value, .. } = &mut arg.kind {
+                return value.as_mut();
+            }
+            unreachable!()
+        }
+        arg
+    }
+
+    fn check_response_call(&mut self, args: &mut [Expr], span: Span) -> Result<Type, String> {
+        // Parameter order: status, body, body_hex, headers. `headers=` is not
+        // supported yet and is reported explicitly instead of silently ignored.
+        let slots = self.bind_keyword_arguments(
+            "Response",
+            args,
+            &["status", "body", "body_hex", "headers"],
+            false,
+        )?;
+        if slots[3].is_some() {
+            return Err(error(
+                span,
+                "`Response` 暂不支持 `headers=` 参数；请创建后用 `.header(name, value)` 或 `.set_header(name, value)` 添加响应头",
+            ));
+        }
+        if slots[0].is_none() {
+            return Err(error(span, "`Response(...)` 缺少必需参数 `status`"));
+        }
+        let has_body = slots[1].is_some();
+        let has_hex = slots[2].is_some();
+        if has_body == has_hex {
+            return Err(error(
+                span,
+                "`Response(...)` 需要且只能指定 `body`（UTF-8 文本）与 `body_hex`（十六进制字节串）之一",
+            ));
+        }
+        let status_index = slots[0];
+        for index in [slots[0], slots[1], slots[2]].into_iter().flatten() {
+            let arg_span = args[index].span;
+            let expected = if Some(index) == status_index {
+                Type::I64
+            } else {
+                Type::String
+            };
+            let value = Self::argument_value(&mut args[index]);
+            let actual = self.check_expr(value, Some(&expected), false)?;
+            let ok = if Some(index) == status_index {
+                actual.is_integer() && compatible(&Type::I64, &actual)
+            } else {
+                actual == Type::String
+            };
+            if !ok {
+                let label = if Some(index) == status_index {
+                    "status（整数状态码）"
+                } else if slots[1] == Some(index) {
+                    "body（string）"
+                } else {
+                    "body_hex（string）"
+                };
+                return Err(error(
+                    arg_span,
+                    format!("`Response` 的参数 {label} 类型不匹配，收到 {actual}"),
+                ));
+            }
+        }
+        Ok(Type::Response)
+    }
+
+    /// Resolves `http.Response(...)` / `http.Request(...)` / `http.Server`
+    /// where `http` is a module alias created by `import sylva.http as http`.
+    fn check_http_module_call(
+        &mut self,
+        _alias: &str,
+        name: &str,
+        args: &mut [Expr],
+        span: Span,
+    ) -> Result<Type, String> {
+        self.uses_http = true;
+        match name {
+            "Response" => self.check_response_call(args, span),
+            "Request" | "Server" => self.check_http_type_call(name, args, span),
+            other => Err(error(
+                span,
+                format!("模块 `sylva.http` 没有函数 `{other}`；可用：Response、Request、Server，或通过别名访问 `server.route/listen`"),
+            )),
+        }
+    }
+
+    /// Looks up a member on a value receiver type.
+    fn check_member_expression(
+        &mut self,
+        object: &mut Expr,
+        name: &str,
+        span: Span,
+        _expected: Option<&Type>,
+    ) -> Result<Type, String> {
+        if direct_module_alias(object, &self.module_aliases).is_some() {
+            self.uses_http = true;
+            return match name {
+                "server" => Ok(Type::Server),
+                other => Err(error(
+                    span,
+                    format!("模块 `sylva.http` 没有常量 `{other}`；可用 `server`、类型 `Response`/`Request`/`Server`"),
+                )),
+            };
+        }
+        let object_type = self.check_expr(object, None, false)?;
+        self.uses_http = true;
+        match (&object_type, name) {
+            (Type::Request, "method" | "path" | "query" | "version" | "target" | "peer") => {
+                Ok(Type::String)
+            }
+            (Type::Request, "body") => Ok(Type::String),
+            (Type::Request, "body_hex") => Ok(Type::String),
+            (Type::Request, "body_len") => Ok(Type::I64),
+            (Type::Response, "status") => Ok(Type::I64),
+            (Type::Response, "body") => Ok(Type::String),
+            (Type::Response, "body_hex") => Ok(Type::String),
+            (Type::Response, "body_len") => Ok(Type::I64),
+            (Type::Server, "routes") => Ok(Type::I64),
+            (Type::Server, "keepalive" | "shutdown") => Ok(Type::Bool),
+            (Type::Server, "max_body" | "timeout_ms") => Ok(Type::I64),
+            (Type::Task { inner }, _) => Err(error(
+                span,
+                format!("Task[{inner}] 没有成员 `{name}`；请使用 `await(任务)` 获取结果"),
+            )),
+            (other, _) => Err(error(span, format!("类型 {other} 没有成员 `{name}`"))),
+        }
+    }
+
+    fn check_method_call(
+        &mut self,
+        object: &mut Expr,
+        object_type: Type,
+        name: &str,
+        args: &mut [Expr],
+        span: Span,
+    ) -> Result<Type, String> {
+        self.uses_http = true;
+        if let ExprKind::Name(alias) = &object.kind {
+            if self.module_aliases.contains(alias)
+                && object.ty == Some(Type::Server)
+                && object.binding.is_none()
+            {
+                // `http.Response(...)` / `http.Request(...)` via a module alias.
+                if name == "Response" {
+                    return self.check_response_call(args, span);
+                }
+                if name == "Request" || name == "Server" {
+                    return self.check_http_type_call(name, args, span);
+                }
+                return Err(error(
+                    span,
+                    format!("模块 `{alias}`（sylva.http）没有成员 `{name}`；可用：Response、Request、Server"),
+                ));
+            }
+        }
+        match object_type {
+            Type::Request => {
+                if !matches!(name, "header" | "get_header") {
+                    return Err(error(
+                        span,
+                        format!("Request 没有方法 `{name}`；可用方法：header(name)、get_header(name) 与成员 method/path/query/body"),
+                    ));
+                }
+                if args.len() != 1 {
+                    return Err(error(span, format!("`Request.{name}` 需要恰好 1 个 header 名称参数")));
+                }
+                self.reject_keyword_arg(&args[0], name)?;
+                let actual = self.check_expr(&mut args[0], Some(&Type::String), false)?;
+                if actual != Type::String {
+                    return Err(error(args[0].span, format!("`Request.{name}` 的头名称必须是 string，收到 {actual}")));
+                }
+                Ok(Type::String)
+            }
+            Type::Response => match name {
+                "header" => {
+                    if args.len() != 1 {
+                        return Err(error(span, "`Response.header(name)` 需要恰好 1 个 header 名称参数"));
+                    }
+                    self.reject_keyword_arg(&args[0], "header")?;
+                    let actual = self.check_expr(&mut args[0], Some(&Type::String), false)?;
+                    if actual != Type::String {
+                        return Err(error(args[0].span, format!("`Response.header` 的名称必须是 string，收到 {actual}")));
+                    }
+                    Ok(Type::String)
+                }
+                "set_header" => {
+                    if args.len() != 2 {
+                        return Err(error(span, "`Response.set_header(name, value)` 需要恰好 2 个 string 参数"));
+                    }
+                    for arg in args.iter_mut() {
+                        self.reject_keyword_arg(arg, "set_header")?;
+                        let actual = self.check_expr(arg, Some(&Type::String), false)?;
+                        if actual != Type::String {
+                            return Err(error(arg.span, format!("`Response.set_header` 的名称和值必须是 string，收到 {actual}")));
+                        }
+                    }
+                    Ok(Type::Void)
+                }
+                "with_header" => {
+                    if args.len() != 2 {
+                        return Err(error(span, "`Response.with_header(name, value)` 需要恰好 2 个 string 参数"));
+                    }
+                    for arg in args.iter_mut() {
+                        self.reject_keyword_arg(arg, "with_header")?;
+                        let actual = self.check_expr(arg, Some(&Type::String), false)?;
+                        if actual != Type::String {
+                            return Err(error(arg.span, format!("`Response.with_header` 的名称和值必须是 string，收到 {actual}")));
+                        }
+                    }
+                    Ok(Type::Response)
+                }
+                other => Err(error(
+                    span,
+                    format!("Response 没有方法 `{other}`；可用方法：header(name)、set_header(name, value)、with_header(name, value)"),
+                )),
+            },
+            Type::Server => self.check_server_method(name, args, span),
+            other => Err(error(
+                span,
+                format!("类型 {other} 没有方法 `{name}`"),
+            )),
+        }
+    }
+
+    fn check_server_method(
+        &mut self,
+        name: &str,
+        args: &mut [Expr],
+        span: Span,
+    ) -> Result<Type, String> {
+        match name {
+            "route" => {
+                if args.len() != 3 {
+                    return Err(error(
+                        span,
+                        format!("`server.route(method, path, handler)` 需要恰好 3 个参数，收到 {} 个", args.len()),
+                    ));
+                }
+                for arg in args.iter_mut() {
+                    self.reject_keyword_arg(arg, "route")?;
+                }
+                let method_type = self.check_expr(&mut args[0], Some(&Type::String), false)?;
+                if method_type != Type::String {
+                    return Err(error(args[0].span, format!("`server.route` 的 method 必须是 string，收到 {method_type}")));
+                }
+                let path_type = self.check_expr(&mut args[1], Some(&Type::String), false)?;
+                if path_type != Type::String {
+                    return Err(error(args[1].span, format!("`server.route` 的 path 必须是 string，收到 {path_type}")));
+                }
+                if let Some(literal) = literal_string(&args[0]) {
+                    if http_method_constant(&literal).is_none() {
+                        return Err(error(
+                            args[0].span,
+                            format!("不支持的路由方法 `{literal}`；可用：GET、POST、PUT、DELETE、PATCH、HEAD、OPTIONS"),
+                        ));
+                    }
+                }
+                if let Some(literal) = literal_string(&args[1]) {
+                    if !literal.starts_with('/') {
+                        return Err(error(args[1].span, format!("路由路径 `{literal}` 必须以 `/` 开头")));
+                    }
+                    if literal.contains('?') || literal.contains('#') || literal.contains(' ') {
+                        return Err(error(args[1].span, format!("路由路径 `{literal}` 必须是静态路径，不能包含查询串、片段或空格")));
+                    }
+                    let existing = self.registered_routes.iter().find(|(m, p)| {
+                        m == &method_key(&literal_method(&args[0]).unwrap_or_else(|| literal.clone()))
+                            && p == &literal
+                    });
+                    if let Some((method, path)) = existing {
+                        return Err(error(
+                            args[1].span,
+                            format!("重复注册路由 {method} {path}；同一方法和路径只能注册一个处理器"),
+                        ));
+                    }
+                }
+                // Handler: a function name with the exact `(Request) -> Response` signature.
+                let ExprKind::Name(handler_name) = &args[2].kind else {
+                    return Err(error(
+                        args[2].span,
+                        "`server.route` 的 handler 必须是已定义的处理器函数名（形如 `def index(req: Request) -> Response`）",
+                    ));
+                };
+                let handler_name = handler_name.clone();
+                let Some((params, ret)) = self.functions.get(&handler_name).cloned() else {
+                    return Err(error(
+                        args[2].span,
+                        format!("`server.route` 的处理器 `{handler_name}` 尚未定义为函数"),
+                    ));
+                };
+                if params.len() != 1 || params[0] != Type::Request || ret != Type::Response {
+                    return Err(error(
+                        args[2].span,
+                        format!(
+                            "路由处理器 `{handler_name}` 的签名必须是 `(Request) -> Response`，实际为 ({}) -> {ret}",
+                            params.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
+                        ),
+                    ));
+                }
+                args[2].ty = Some(Type::Handler);
+                if let (Some(method), Some(path)) = (literal_string(&args[0]), literal_string(&args[1])) {
+                    if self.registered_routes.contains(&(method.clone(), path.clone())) {
+                        return Err(error(
+                            args[1].span,
+                            format!("重复注册路由 {method} {path}；同一方法和路径只能注册一个处理器"),
+                        ));
+                    }
+                    self.registered_routes.push((method, path));
+                }
+                Ok(Type::Void)
+            }
+            "listen" => {
+                if args.len() != 1 {
+                    return Err(error(span, format!("`server.listen(address)` 需要恰好 1 个监听地址参数，收到 {} 个", args.len())));
+                }
+                self.reject_keyword_arg(&args[0], "listen")?;
+                let actual = self.check_expr(&mut args[0], Some(&Type::String), false)?;
+                if actual != Type::String {
+                    return Err(error(args[0].span, format!("`server.listen` 的地址必须是 string，收到 {actual}")));
+                }
+                if let Some(literal) = literal_string(&args[0]) {
+                    if let Err(message) = validate_listen_address(&literal) {
+                        return Err(error(args[0].span, message));
+                    }
+                }
+                Ok(Type::Void)
+            }
+            "shutdown" => {
+                if !args.is_empty() {
+                    return Err(error(span, "`server.shutdown()` 不接受参数"));
+                }
+                Ok(Type::Void)
+            }
+            "reset" => {
+                if !args.is_empty() {
+                    return Err(error(span, "`server.reset()` 不接受参数"));
+                }
+                self.registered_routes.clear();
+                Ok(Type::Void)
+            }
+            "debug_exchange" => {
+                if args.len() != 1 {
+                    return Err(error(span, "`server.debug_exchange(raw_request)` 需要恰好 1 个原始请求 string 参数"));
+                }
+                self.reject_keyword_arg(&args[0], "debug_exchange")?;
+                let actual = self.check_expr(&mut args[0], Some(&Type::String), false)?;
+                if actual != Type::String {
+                    return Err(error(args[0].span, format!("`server.debug_exchange` 的参数必须是 string，收到 {actual}")));
+                }
+                Ok(Type::String)
+            }
+            other => Err(error(
+                span,
+                format!("Server 没有方法 `{other}`；可用：route、listen、shutdown、reset、debug_exchange"),
+            )),
+        }
     }
 
     fn infer_tensor_literal_rows(
@@ -1887,6 +2974,10 @@ fn statements_always_return(statements: &[Stmt]) -> bool {
 fn statement_always_returns(statement: &Stmt) -> bool {
     match statement {
         Stmt::Return(_, _) => true,
+        // An expression of type `never` (for example `raise("...")`) diverges:
+        // every path through it leaves the function normally (by failing the
+        // current task) instead of falling through without a return value.
+        Stmt::Expr(expression) => expression.ty == Some(Type::Never),
         Stmt::If {
             branches,
             otherwise: Some(otherwise),
@@ -1900,6 +2991,233 @@ fn statement_always_returns(statement: &Stmt) -> bool {
     }
 }
 
+/// Collects variable names referenced inside a `spawn(...)` expression.
+fn collect_spawn_captures(expression: &Expr, out: &mut Vec<String>) {
+    match &expression.kind {
+        ExprKind::Name(name) => out.push(name.clone()),
+        ExprKind::Unary { value, .. }
+        | ExprKind::Ref { value, .. }
+        | ExprKind::Deref { value }
+        | ExprKind::Transpose { value }
+        | ExprKind::Arg { value, .. }
+        | ExprKind::Member { object: value, .. } => collect_spawn_captures(value, out),
+        ExprKind::Binary { left, right, .. } => {
+            collect_spawn_captures(left, out);
+            collect_spawn_captures(right, out);
+        }
+        ExprKind::TensorLiteral(items) => {
+            for item in items {
+                collect_spawn_captures(item, out);
+            }
+        }
+        ExprKind::MethodCall { object, args, .. } => {
+            collect_spawn_captures(object, out);
+            for arg in args {
+                collect_spawn_captures(arg, out);
+            }
+        }
+        ExprKind::FString(parts) => {
+            for part in parts {
+                if let FStringPart::Value(value) = part {
+                    collect_spawn_captures(value, out);
+                }
+            }
+        }
+        ExprKind::Call { args, .. } => {
+            for arg in args {
+                collect_spawn_captures(arg, out);
+            }
+        }
+        ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::String(_) => {}
+    }
+}
+
 fn error(span: Span, message: impl AsRef<str>) -> String {
     format!("{}:{}: {}", span.line, span.column, message.as_ref())
+}
+
+/// Pre-scans top-level `sylva.http` imports. Functions are type-checked before
+/// top-level statements execute, so names and aliases introduced by imports
+/// must be known up front: `Request`/`Response`/`Server` type names, module
+/// aliases from `import sylva.http as alias`, and `server` singleton aliases.
+fn prescan_http_imports(
+    statements: &[Stmt],
+    signature_types: &mut HashSet<String>,
+    module_aliases: &mut HashSet<String>,
+    server_singletons: &mut HashSet<String>,
+) {
+    for statement in statements {
+        let Stmt::Import { module, names, .. } = statement else {
+            continue;
+        };
+        if module != "sylva.http" {
+            continue;
+        }
+        if names.is_empty() {
+            // Plain `import sylva.http`: brings the type names into scope.
+            signature_types.extend(["Request", "Response", "Server"].map(str::to_string));
+            continue;
+        }
+        if names.len() == 1 && names[0].0.starts_with("import:") {
+            // `import sylva.http as alias`: the alias is a namespace, not a
+            // value; its HTTP members are resolved syntactically. Registering
+            // it up front lets function bodies (checked before top-level
+            // statements) use `alias.Response`, `alias.server.route`, ... .
+            if let Some(alias) = &names[0].1 {
+                if !is_reserved_binding(alias) {
+                    module_aliases.insert(alias.clone());
+                    signature_types.extend(["Request", "Response", "Server"].map(str::to_string));
+                }
+            }
+            continue;
+        }
+        for (name, alias) in names {
+            let local = alias.clone().unwrap_or_else(|| name.clone());
+            match name.as_str() {
+                "Request" => {
+                    signature_types.insert("Request".into());
+                    if let Some(alias) = alias {
+                        signature_types.insert(format!("Request as {alias}"));
+                    }
+                    let _ = local;
+                }
+                "Response" => {
+                    signature_types.insert("Response".into());
+                    if let Some(alias) = alias {
+                        signature_types.insert(format!("Response as {alias}"));
+                    }
+                }
+                "Server" => {
+                    signature_types.insert("Server".into());
+                    if let Some(alias) = alias {
+                        signature_types.insert(format!("Server as {alias}"));
+                    }
+                }
+                "server" => {
+                    signature_types.insert("server".into());
+                    signature_types.insert("Server".into());
+                    server_singletons.insert(local);
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+/// Matches an expression that is *syntactically* a module alias name
+/// (`import sylva.http as http`), without consulting the lexical scope.
+fn direct_module_alias(object: &Expr, module_aliases: &HashSet<String>) -> Option<String> {
+    let ExprKind::Name(name) = &object.kind else {
+        return None;
+    };
+    if module_aliases.contains(name) {
+        Some(name.clone())
+    } else {
+        None
+    }
+}
+
+fn is_reserved_binding(name: &str) -> bool {
+    matches!(
+        name,
+        "def"
+            | "return"
+            | "let"
+            | "mut"
+            | "for"
+            | "while"
+            | "if"
+            | "elif"
+            | "else"
+            | "break"
+            | "continue"
+            | "in"
+            | "range"
+            | "true"
+            | "false"
+            | "and"
+            | "or"
+            | "not"
+            | "import"
+            | "from"
+            | "as"
+            | "await"
+            | "async"
+            | "spawn"
+            | "print"
+    )
+}
+
+fn literal_string(expression: &Expr) -> Option<String> {
+    if let ExprKind::String(value) = &expression.kind {
+        return Some(value.clone());
+    }
+    None
+}
+
+fn literal_method(expression: &Expr) -> Option<String> {
+    literal_string(expression).and_then(|text| http_method_constant(&text))
+}
+
+fn http_method_constant(name: &str) -> Option<String> {
+    let upper = name.to_ascii_uppercase();
+    if matches!(
+        upper.as_str(),
+        "GET" | "POST" | "PUT" | "DELETE" | "PATCH" | "HEAD" | "OPTIONS"
+    ) && upper == name
+    {
+        Some(upper)
+    } else {
+        None
+    }
+}
+
+fn method_key(method: &str) -> String {
+    method.to_string()
+}
+
+/// Static validation for `server.listen("ip:port")` literals, mirroring the
+/// runtime address parser so obvious mistakes are caught by `sylva check`.
+fn validate_listen_address(address: &str) -> Result<(), String> {
+    let Some((host, port_text)) = address.rsplit_once(':') else {
+        return Err(format!(
+            "监听地址 `{address}` 格式无效；应为 IPv4:端口，例如 127.0.0.1:8080"
+        ));
+    };
+    if host.starts_with('[') || host.contains(':') {
+        return Err(format!(
+            "监听地址 `{address}` 使用 IPv6；v0.3 的 sylva.http 仅支持 IPv4 地址"
+        ));
+    }
+    if host.is_empty() {
+        return Err(format!("监听地址 `{address}` 缺少主机部分"));
+    }
+    if !host.eq_ignore_ascii_case("localhost") {
+        let parts: Vec<&str> = host.split('.').collect();
+        if parts.len() != 4 {
+            return Err(format!(
+                "监听地址 `{address}` 的主机 `{host}` 不是点分十进制 IPv4 地址"
+            ));
+        }
+        for part in parts {
+            if part.is_empty()
+                || part.len() > 3
+                || !part.bytes().all(|byte| byte.is_ascii_digit())
+                || part.parse::<u16>().map_or(true, |value| value > 255)
+            {
+                return Err(format!("监听地址 `{address}` 的 IPv4 段 `{part}` 无效"));
+            }
+        }
+    }
+    if port_text.is_empty() || port_text.len() > 5 || !port_text.bytes().all(|b| b.is_ascii_digit())
+    {
+        return Err(format!("监听地址 `{address}` 的端口 `{port_text}` 无效"));
+    }
+    let port: u32 = port_text
+        .parse()
+        .map_err(|_| format!("监听地址 `{address}` 的端口无效"))?;
+    if port == 0 || port > 65535 {
+        return Err(format!("监听地址 `{address}` 的端口超出 1..65535"));
+    }
+    Ok(())
 }

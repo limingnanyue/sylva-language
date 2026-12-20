@@ -1,0 +1,17 @@
+# Sylva v0.3 最小 Web 服务示例：GET / 与 GET /health。
+# 运行：sylva run examples/http_hello.syl
+# 启动后可用浏览器或 curl 访问 http://127.0.0.1:8080/ 与 http://127.0.0.1:8080/health
+from sylva.http import Request, Response, server
+
+
+def index(req: Request) -> Response:
+    return Response(status=200, body="Hello Sylva")
+
+
+def health(req: Request) -> Response:
+    return Response(status=200, body="ok").with_header("X-Sylva-Health", "ok")
+
+
+server.route("GET", "/", index)
+server.route("GET", "/health", health)
+server.listen("127.0.0.1:8080")

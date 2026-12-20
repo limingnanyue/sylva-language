@@ -1,365 +1,24 @@
+//! Rust backend for Sylva: emits a self-contained native program for the
+//! default Rust code path. The platform runtime templates live in
+//! `runtime_windows.rs` / `runtime_linux.rs`; cooperative tasks and HTTP live
+//! in `task_runtime.rs` / `http_runtime.rs` and are only embedded when used.
+
 use crate::ast::{
     AssignTarget, DimSpec, Expr, ExprKind, FStringPart, Function, Stmt, TensorDtype, TensorShape,
     Type,
 };
+use crate::http_runtime::HTTP_RUNTIME;
 use crate::literal::{
     float_literal_text, is_float_literal, is_integer_literal, signed_integer_literal,
 };
-use crate::semantic::{is_tensor_builtin, numeric_promotion, CheckedProgram};
+use crate::runtime_linux::LINUX_RUNTIME;
+use crate::runtime_windows::WINDOWS_RUNTIME;
+use crate::semantic::{is_task_builtin, is_tensor_builtin, numeric_promotion, CheckedProgram};
 use crate::shape;
+use crate::task_runtime::TASK_RUNTIME;
 use crate::tensor_runtime::TENSOR_RUNTIME;
 use std::cell::Cell;
 use std::collections::HashMap;
-
-const WINDOWS_RUNTIME: &str = r####"#![no_std]
-#![no_main]
-#![allow(dead_code, unused_imports, unused_mut, unused_parens, unused_variables, unused_assignments, unused_comparisons, arithmetic_overflow, unreachable_code, unsafe_op_in_unsafe_fn)]
-extern crate alloc;
-use alloc::format;
-use alloc::string::String;
-use core::alloc::{GlobalAlloc, Layout};
-use core::arch::global_asm;
-use core::panic::PanicInfo;
-
-#[no_mangle]
-pub static _fltused: i32 = 0;
-
-global_asm!(r#"
-.text
-.global memcpy
-memcpy:
-    mov rax, rcx
-    test r8, r8
-    jz .Lsv_memcpy_done
-    xor r9d, r9d
-.Lsv_memcpy_loop:
-    mov r10b, byte ptr [rdx + r9]
-    mov byte ptr [rcx + r9], r10b
-    inc r9
-    cmp r9, r8
-    jb .Lsv_memcpy_loop
-.Lsv_memcpy_done:
-    ret
-
-.global memset
-memset:
-    mov rax, rcx
-    test r8, r8
-    jz .Lsv_memset_done
-    xor r9d, r9d
-.Lsv_memset_loop:
-    mov byte ptr [rcx + r9], dl
-    inc r9
-    cmp r9, r8
-    jb .Lsv_memset_loop
-.Lsv_memset_done:
-    ret
-
-.global memmove
-memmove:
-    mov rax, rcx
-    test r8, r8
-    jz .Lsv_memmove_done
-    cmp rcx, rdx
-    je .Lsv_memmove_done
-    jb .Lsv_memmove_forward
-    mov r9, rdx
-    add r9, r8
-    cmp rcx, r9
-    jae .Lsv_memmove_forward
-    mov r9, r8
-.Lsv_memmove_backward_loop:
-    dec r9
-    mov r10b, byte ptr [rdx + r9]
-    mov byte ptr [rcx + r9], r10b
-    test r9, r9
-    jnz .Lsv_memmove_backward_loop
-    ret
-.Lsv_memmove_forward:
-    xor r9d, r9d
-.Lsv_memmove_forward_loop:
-    cmp r9, r8
-    jae .Lsv_memmove_done
-    mov r10b, byte ptr [rdx + r9]
-    mov byte ptr [rcx + r9], r10b
-    inc r9
-    jmp .Lsv_memmove_forward_loop
-.Lsv_memmove_done:
-    ret
-
-.global memcmp
-memcmp:
-    xor eax, eax
-    test r8, r8
-    jz .Lsv_memcmp_done
-    xor r9d, r9d
-.Lsv_memcmp_loop:
-    movzx eax, byte ptr [rcx + r9]
-    movzx r10d, byte ptr [rdx + r9]
-    sub eax, r10d
-    jnz .Lsv_memcmp_done
-    inc r9
-    cmp r9, r8
-    jb .Lsv_memcmp_loop
-.Lsv_memcmp_done:
-    ret
-
-.global bcmp
-bcmp:
-    jmp memcmp
-
-.global strlen
-strlen:
-    xor eax, eax
-.Lsv_strlen_loop:
-    cmp byte ptr [rcx + rax], 0
-    je .Lsv_strlen_done
-    inc rax
-    jmp .Lsv_strlen_loop
-.Lsv_strlen_done:
-    ret
-
-.global __CxxFrameHandler3
-__CxxFrameHandler3:
-    ret
-"#);
-
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
-    fn GetStdHandle(n_std_handle: u32) -> isize;
-    fn WriteFile(
-        h_file: isize,
-        buffer: *const u8,
-        bytes_to_write: u32,
-        bytes_written: *mut u32,
-        overlapped: *mut core::ffi::c_void,
-    ) -> i32;
-    fn ExitProcess(exit_code: u32) -> !;
-    fn GetProcessHeap() -> *mut core::ffi::c_void;
-    fn HeapAlloc(heap: *mut core::ffi::c_void, flags: u32, bytes: usize) -> *mut u8;
-    fn HeapFree(heap: *mut core::ffi::c_void, flags: u32, memory: *mut u8) -> i32;
-    fn SetConsoleOutputCP(code_page: u32) -> i32;
-    fn GetCurrentProcessId() -> u32;
-    fn GetCurrentThreadId() -> u32;
-    fn QueryPerformanceCounter(performance_count: *mut i64) -> i32;
-}
-
-struct WinHeap;
-
-unsafe impl GlobalAlloc for WinHeap {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        let heap = GetProcessHeap();
-        if layout.align() <= 16 {
-            HeapAlloc(heap, 0, layout.size().max(1))
-        } else {
-            let total = layout
-                .size()
-                .saturating_add(layout.align())
-                .saturating_add(core::mem::size_of::<usize>());
-            let raw = HeapAlloc(heap, 0, total);
-            if raw.is_null() {
-                return core::ptr::null_mut();
-            }
-            let addr = raw as usize + core::mem::size_of::<usize>();
-            let aligned = (addr + layout.align() - 1) & !(layout.align() - 1);
-            (aligned as *mut usize).write(raw as usize);
-            aligned as *mut u8
-        }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        let raw = if layout.align() <= 16 {
-            ptr
-        } else {
-            (*(ptr as *mut usize).sub(1)) as *mut u8
-        };
-        HeapFree(GetProcessHeap(), 0, raw);
-    }
-}
-
-#[global_allocator]
-static ALLOCATOR: WinHeap = WinHeap;
-
-fn sv_write(handle: u32, bytes: &[u8]) {
-    let mut offset = 0usize;
-    while offset < bytes.len() {
-        let remaining = bytes.len() - offset;
-        let chunk = remaining.min(u32::MAX as usize) as u32;
-        let mut written = 0u32;
-        let ok = unsafe {
-            WriteFile(
-                GetStdHandle(handle),
-                bytes.as_ptr().add(offset),
-                chunk,
-                &mut written,
-                core::ptr::null_mut(),
-            )
-        };
-        if ok == 0 || written == 0 {
-            break;
-        }
-        offset += written as usize;
-    }
-}
-
-fn sv_print(text: &str) {
-    sv_write(0xFFFF_FFF5, text.as_bytes());
-}
-
-fn sv_println(text: &str) {
-    sv_print(text);
-    sv_print("\n");
-}
-
-fn sv_fail(message: &str) -> ! {
-    sv_write(0xFFFF_FFF4, message.as_bytes());
-    sv_write(0xFFFF_FFF4, b"\n");
-    unsafe { ExitProcess(1) }
-}
-
-fn sv_entropy_seed() -> u64 {
-    let mut performance_count = 0i64;
-    let stack_marker = 0u8;
-    let _ = unsafe { QueryPerformanceCounter(&mut performance_count) };
-    let mut seed = performance_count as u64;
-    seed ^= (unsafe { GetCurrentProcessId() } as u64).rotate_left(32);
-    seed ^= (unsafe { GetCurrentThreadId() } as u64).rotate_left(17);
-    seed ^= (&stack_marker as *const u8 as usize as u64).rotate_left(7);
-    seed
-}
-
-struct SvRange {
-    current: i64,
-    end: i64,
-    step: i64,
-    done: bool,
-}
-
-impl SvRange {
-    fn new(current: i64, end: i64, step: i64) -> Self {
-        if step == 0 {
-            sv_fail("Sylva runtime error: range step cannot be zero");
-        }
-        Self {
-            current,
-            end,
-            step,
-            done: false,
-        }
-    }
-}
-
-impl Iterator for SvRange {
-    type Item = i64;
-
-    fn next(&mut self) -> Option<i64> {
-        if self.done {
-            return None;
-        }
-        let proceed = if self.step > 0 {
-            self.current < self.end
-        } else {
-            self.current > self.end
-        };
-        if !proceed {
-            self.done = true;
-            return None;
-        }
-        let value = self.current;
-        match self.current.checked_add(self.step) {
-            Some(next) => self.current = next,
-            None => self.done = true,
-        }
-        Some(value)
-    }
-}
-
-#[panic_handler]
-fn panic(_info: &PanicInfo) -> ! {
-    sv_write(0xFFFF_FFF4, b"Sylva runtime panic\n");
-    unsafe { ExitProcess(101) }
-}
-"####;
-
-const LINUX_RUNTIME: &str = r####"#![allow(dead_code, unused_imports, unused_mut, unused_parens, unused_variables, unused_assignments, unused_comparisons, arithmetic_overflow, unreachable_code)]
-extern crate alloc;
-use alloc::format;
-use alloc::string::String;
-
-fn sv_print(text: &str) {
-    use std::io::Write;
-    let stdout = std::io::stdout();
-    let mut lock = stdout.lock();
-    let _ = lock.write_all(text.as_bytes());
-    let _ = lock.flush();
-}
-
-fn sv_println(text: &str) {
-    sv_print(text);
-    sv_print("\n");
-}
-
-fn sv_fail(message: &str) -> ! {
-    eprintln!("{message}");
-    std::process::exit(1)
-}
-
-fn sv_entropy_seed() -> u64 {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos() as u64;
-    let stack_marker = 0u8;
-    now ^ (std::process::id() as u64).rotate_left(32)
-        ^ (&stack_marker as *const u8 as usize as u64).rotate_left(17)
-}
-
-struct SvRange {
-    current: i64,
-    end: i64,
-    step: i64,
-    done: bool,
-}
-
-impl SvRange {
-    fn new(current: i64, end: i64, step: i64) -> Self {
-        if step == 0 {
-            sv_fail("Sylva runtime error: range step cannot be zero");
-        }
-        Self {
-            current,
-            end,
-            step,
-            done: false,
-        }
-    }
-}
-
-impl Iterator for SvRange {
-    type Item = i64;
-
-    fn next(&mut self) -> Option<i64> {
-        if self.done {
-            return None;
-        }
-        let proceed = if self.step > 0 {
-            self.current < self.end
-        } else {
-            self.current > self.end
-        };
-        if !proceed {
-            self.done = true;
-            return None;
-        }
-        let value = self.current;
-        match self.current.checked_add(self.step) {
-            Some(next) => self.current = next,
-            None => self.done = true,
-        }
-        Some(value)
-    }
-}
-"####;
 
 pub fn generate_rust(checked: &CheckedProgram) -> Result<String, String> {
     let mut out = String::from(if cfg!(windows) {
@@ -372,6 +31,16 @@ pub fn generate_rust(checked: &CheckedProgram) -> Result<String, String> {
         out.push_str(TENSOR_RUNTIME);
         out.push('\n');
     }
+    if checked.uses_tasks || checked.uses_http {
+        out.push_str("mod sv_task_rt {\n");
+        out.push_str(TASK_RUNTIME);
+        out.push_str("}\n");
+    }
+    if checked.uses_http {
+        out.push_str("mod sv_http_rt {\n");
+        out.push_str(HTTP_RUNTIME);
+        out.push_str("}\n");
+    }
     for function in &checked.program.functions {
         emit_function(&mut out, function, checked)?;
         out.push('\n');
@@ -379,6 +48,10 @@ pub fn generate_rust(checked: &CheckedProgram) -> Result<String, String> {
     let emitter = Emitter {
         checked,
         return_type: None,
+        tail_expr: Some(format!(
+            "{{ sv_task_rt::sv_task_raise(String::from({})); }}",
+            rust_string("顶层 await/raise 出现在顶层语句中且任务失败")
+        )),
         temp_counter: Cell::new(0),
         symbol_locals: HashMap::new(),
     };
@@ -386,14 +59,30 @@ pub fn generate_rust(checked: &CheckedProgram) -> Result<String, String> {
         out.push_str("#[no_mangle]\npub extern \"system\" fn mainCRTStartup() -> ! {\n");
         line(&mut out, 1, "unsafe { SetConsoleOutputCP(65001); }");
         emitter.statements(&mut out, &checked.program.statements, 1)?;
-        line(&mut out, 1, "unsafe { ExitProcess(0) }");
+        emit_program_epilogue(&mut out, checked, 1, "unsafe { ExitProcess(0) }");
         out.push_str("}\n");
     } else {
         out.push_str("fn main() {\n");
         emitter.statements(&mut out, &checked.program.statements, 1)?;
+        emit_program_epilogue(&mut out, checked, 1, "std::process::exit(0)");
         out.push_str("}\n");
     }
     Ok(out)
+}
+
+/// Emits the end of `main`: drains detached tasks, reports unobserved task
+/// failures and exits with `exit_statement`.
+fn emit_program_epilogue(
+    out: &mut String,
+    checked: &CheckedProgram,
+    depth: usize,
+    exit_statement: &str,
+) {
+    if checked.uses_tasks || checked.uses_http {
+        line(out, depth, "sv_task_rt::sv_task_drain();");
+        line(out, depth, "sv_task_rt::sv_task_shutdown();");
+    }
+    line(out, depth, exit_statement);
 }
 
 fn emit_function(
@@ -487,16 +176,25 @@ fn emit_function(
     let emitter = Emitter {
         checked,
         return_type: Some(return_type.clone()),
+        tail_expr: None,
         temp_counter: Cell::new(0),
         symbol_locals,
     };
-    emitter.statements(out, &function.body, 1)?;
-    if *return_type != Type::Void {
-        line(
-            out,
-            1,
-            "sv_fail(\"Sylva internal error: function exited without return\");",
-        );
+    if matches!(return_type, Type::Never) {
+        // `raise(...)` performs `!`-typed divergence in place of a return.
+        emitter.statements(out, &function.body, 1)?;
+    } else if *return_type != Type::Void {
+        // Same block as the body so `return expr` statements (which may move
+        // captured String values out of a task closure) are allowed, and the
+        // final expression produced by generator-built bodies (e.g. void tasks
+        // that end in a spawned child's await) is returned as the value.
+        line(out, 1, "{");
+        emitter.statements(out, &function.body, 2)?;
+        let tail = emitter.tail_value(return_type)?;
+        line(out, 2, &format!("return {tail};"));
+        line(out, 1, "}");
+    } else {
+        emitter.statements(out, &function.body, 1)?;
     }
     line(out, 0, "}");
     Ok(())
@@ -505,6 +203,11 @@ fn emit_function(
 struct Emitter<'a> {
     checked: &'a CheckedProgram,
     return_type: Option<Type>,
+    /// Rust expression to use as the implicit tail value of a body when it
+    /// does not already end in a `return` statement. Builtin bodies such as
+    /// `server.*` calls reference a synthetic binding, so the emitter rewrites
+    /// `return expr` and the implicit tail to that expression.
+    tail_expr: Option<String>,
     temp_counter: Cell<usize>,
     symbol_locals: HashMap<String, String>,
 }
@@ -592,6 +295,30 @@ impl Emitter<'_> {
                         };
                         (format!("(*{})", ident(ref_id)), target_ty.as_ref().clone())
                     }
+                    AssignTarget::Member { object, name } => {
+                        let Type::Server = object
+                            .ty
+                            .clone()
+                            .ok_or_else(|| "内部错误：成员赋值目标缺少类型".to_string())?
+                        else {
+                            return Err("内部错误：成员赋值目标不是 server".into());
+                        };
+                        let rhs = self.expr(value)?;
+                        let call = match name.as_str() {
+                            "max_body" => format!("sv_http_rt::sv_server_set_max_body({rhs})"),
+                            "timeout_ms" => {
+                                format!("sv_http_rt::sv_server_set_timeout_ms({rhs})")
+                            }
+                            "keepalive" => {
+                                format!("sv_http_rt::sv_server_set_keepalive({rhs})")
+                            }
+                            other => {
+                                return Err(format!("内部错误：server 成员 `{other}` 不可赋值"));
+                            }
+                        };
+                        line(out, depth, &format!("{call};"));
+                        return Ok(());
+                    }
                 };
                 if target_type.is_tensor() {
                     let rhs = if op == "=" {
@@ -622,16 +349,28 @@ impl Emitter<'_> {
                 }
             }
             Stmt::Expr(expression) => {
-                line(out, depth, &format!("{};", self.expr(expression)?));
+                if let Some(call) = self.http_builtin_expr(expression)? {
+                    // A bare builtin call used as a statement: discard any value.
+                    line(out, depth, &format!("let _ = {call};"));
+                } else {
+                    line(out, depth, &format!("{};", self.expr(expression)?));
+                }
+            }
+            Stmt::Import { .. } => {
+                // Imports only affect name resolution and runtime selection.
             }
             Stmt::Return(value, _) => {
                 if let Some(value) = value {
-                    let text = self.expr(value)?;
                     let target = self
                         .return_type
                         .as_ref()
                         .ok_or_else(|| "内部错误：return 缺少函数返回类型".to_string())?;
-                    let text = self.coerce(text, value.ty.as_ref(), target)?;
+                    let text = if let Some(call) = self.http_builtin_expr(value)? {
+                        call
+                    } else {
+                        let text = self.expr(value)?;
+                        self.coerce(text, value.ty.as_ref(), target)?
+                    };
                     if let Type::Tensor { shape, .. } = target {
                         if let Some(pattern) = tensor_shape_pattern(shape) {
                             let temporary = self.fresh_temp();
@@ -748,12 +487,27 @@ impl Emitter<'_> {
         if is_float_literal(expression) {
             return float_literal_expr(expression);
         }
+        if let Some(call) = self.http_builtin_expr(expression)? {
+            return Ok(call);
+        }
         match &expression.kind {
             ExprKind::Int(_) | ExprKind::Float(_) => unreachable!(),
             ExprKind::Bool(value) => Ok(value.to_string()),
             ExprKind::String(value) => Ok(format!("String::from({})", rust_string(value))),
             ExprKind::FString(parts) => self.format_expr(parts),
+            ExprKind::Arg { value, .. } => self.expr(value),
+            ExprKind::Member { name, .. } => Err(format!(
+                "内部错误：成员访问 `.{name}` 未在语义阶段解析为可生成的表达式（{}:{}）",
+                expression.span.line, expression.span.column
+            )),
+            ExprKind::MethodCall { name, .. } => Err(format!(
+                "内部错误：方法调用 `.{name}(...)` 未在语义阶段解析为可生成的表达式（{}:{}）",
+                expression.span.line, expression.span.column
+            )),
             ExprKind::Name(_) => {
+                if expression.binding.is_none() && expression.ty == Some(Type::Server) {
+                    return Ok("sv_http_rt::SvServer".into());
+                }
                 let Some(binding) = expression.binding else {
                     return Err("内部错误：变量引用缺少绑定".into());
                 };
@@ -877,6 +631,9 @@ impl Emitter<'_> {
                 Ok(format!("sv_tensor_transpose({operand})"))
             }
             ExprKind::Call { name, args } if name == "print" => self.print_expr(args),
+            ExprKind::Call { name, args } if is_task_builtin(name) => {
+                self.task_builtin_expression(name, args, expression)
+            }
             ExprKind::Call { name, args } if is_tensor_builtin(name) => {
                 self.tensor_builtin_expression(name, args, expression)
             }
@@ -905,6 +662,11 @@ impl Emitter<'_> {
         let Type::Ref { mutable, .. } = target else {
             return Err("内部错误：引用初始化目标不是引用类型".into());
         };
+        if matches!(expression.ty, Some(Type::Server)) {
+            // The server singleton is a zero-sized value; a reference expression
+            // keeps the surface syntax but codegen uses the value directly.
+            return Ok("sv_http_rt::SvServer".to_string());
+        }
         match &expression.kind {
             ExprKind::Ref { value, .. } => {
                 let ExprKind::Name(_) = &value.kind else {
@@ -1264,10 +1026,343 @@ impl Emitter<'_> {
         }
     }
 
+    /// Rust expression used as the implicit tail value of the current body.
+    /// Functions whose bodies end in `return` still get an (unreachable) tail so
+    /// that `return` statements may move values out of the generated block.
+    fn tail_value(&self, return_type: &Type) -> Result<String, String> {
+        if let Some(tail) = &self.tail_expr {
+            return Ok(tail.clone());
+        }
+        Ok(format!(
+            "{{ sv_fail({}); #[allow(unreachable_code)] {{ loop {{}} }} }}",
+            rust_string(&format!(
+                "Sylva internal error: 返回类型为 {return_type} 的函数缺少 return 语句"
+            ))
+        ))
+    }
+
+    /// Emits `spawn(expr)`, `await(task)`, `raise(message)`, `sleep_ms(ms)` and
+    /// `yield_now()`.
+    fn task_builtin_expression(
+        &self,
+        name: &str,
+        args: &[Expr],
+        _result: &Expr,
+    ) -> Result<String, String> {
+        match name {
+            "spawn" => {
+                let task = &args[0];
+                // The spawned expression is evaluated inside the new task
+                // (call-by-name, like the cooperative task queue): arguments
+                // and expressions are re-evaluated on first resume of the task
+                // and `let` values are captured by value at `spawn` time.
+                let raw = if let ExprKind::Call {
+                    name: function,
+                    args: call_args,
+                } = &task.kind
+                {
+                    if self.checked.function_types.contains_key(function) {
+                        let mut rendered = Vec::new();
+                        for (arg, param) in call_args
+                            .iter()
+                            .zip(self.checked.function_types[function].0.iter())
+                        {
+                            let text = self.expr(arg)?;
+                            rendered.push(self.coerce(text, arg.ty.as_ref(), param)?);
+                        }
+                        format!("{}({})", function_name(function), rendered.join(", "))
+                    } else {
+                        self.expr(task)?
+                    }
+                } else {
+                    self.expr(task)?
+                };
+                Ok(format!("sv_task_rt::sv_task_spawn(move || {{ {raw} }})"))
+            }
+            "await" => {
+                let handle = self.expr(&args[0])?;
+                Ok(format!("sv_task_rt::sv_task_await_or_fail(&({handle}))"))
+            }
+            "raise" => {
+                let message = self.expr(&args[0])?;
+                Ok(format!("sv_task_rt::sv_task_raise({message})"))
+            }
+            "sleep_ms" => {
+                let millis = self.expr(&args[0])?;
+                let millis = self.coerce(millis, args[0].ty.as_ref(), &Type::I64)?;
+                Ok(format!("sv_task_rt::sv_sleep_ms({millis})"))
+            }
+            "yield_now" => Ok("sv_task_rt::sv_task_yield()".to_string()),
+            other => Err(format!("内部错误：未知协程内建 `{other}`")),
+        }
+    }
+
     fn fresh_temp(&self) -> String {
         let index = self.temp_counter.get();
         self.temp_counter.set(index + 1);
         format!("sv_tmp_{index}")
+    }
+
+    /// Renders `server.*`, `Response(...)`, and other `sylva.http` builtin
+    /// calls to Rust runtime expressions. Returns `Ok(None)` when `expression`
+    /// is not an HTTP builtin call (including references to imported types as
+    /// plain identifiers, which have no runtime representation).
+    fn http_builtin_expr(&self, expression: &Expr) -> Result<Option<String>, String> {
+        if !self.checked.uses_http {
+            return Ok(None);
+        }
+        match &expression.kind {
+            ExprKind::Call { name, args } if name == "Response" => {
+                Ok(Some(self.response_constructor_expr(args)?))
+            }
+            ExprKind::MethodCall { object, name, args } => {
+                let http = &self.checked;
+                let is_module_alias = |expr: &Expr| -> bool {
+                    matches!(&expr.kind, ExprKind::Name(alias) if http.module_aliases.contains(alias) && expr.binding.is_none())
+                };
+                if is_module_alias(object) && name == "Response" {
+                    return Ok(Some(self.response_constructor_expr(args)?));
+                }
+                if matches!(&object.kind, ExprKind::Member { object: inner, name: member } if member == "server" && is_module_alias(inner))
+                {
+                    return Ok(Some(self.server_method_expr(name, args)?));
+                }
+                if let Some(receiver) = self.http_value_receiver(object)? {
+                    return match (receiver, name.as_str()) {
+                        (HttpReceiver::Server, method) => {
+                            Ok(Some(self.server_method_expr(method, args)?))
+                        }
+                        (HttpReceiver::Response, method) => {
+                            Ok(Some(self.response_method_expr(object, method, args)?))
+                        }
+                        (HttpReceiver::Request, method) => {
+                            Ok(Some(self.request_method_expr(object, method, args)?))
+                        }
+                    };
+                }
+                Ok(None)
+            }
+            ExprKind::Member { object, name } => {
+                let http = &self.checked;
+                let is_module_alias = |expr: &Expr| -> bool {
+                    matches!(&expr.kind, ExprKind::Name(alias) if http.module_aliases.contains(alias) && expr.binding.is_none())
+                };
+                if name == "server" && is_module_alias(object) {
+                    return Ok(Some("sv_http_rt::SvServer".into()));
+                }
+                if let Some((receiver, receiver_expr)) = self.http_value_receiver_owned(object)? {
+                    let access = match (receiver, name.as_str()) {
+                        (
+                            HttpReceiver::Request,
+                            field @ ("method" | "path" | "query" | "version" | "target" | "peer"
+                            | "body" | "body_hex"),
+                        ) => {
+                            format!("({receiver_expr}).sv_{field}()")
+                        }
+                        (HttpReceiver::Request, "body_len") => {
+                            format!("({receiver_expr}).sv_body_len()")
+                        }
+                        (HttpReceiver::Response, field @ ("status" | "body" | "body_hex")) => {
+                            format!("({receiver_expr}).sv_{field}()")
+                        }
+                        (HttpReceiver::Response, "body_len") => {
+                            format!("({receiver_expr}).sv_body_len()")
+                        }
+                        (HttpReceiver::Server, "routes") => {
+                            "sv_http_rt::server_routes()".to_string()
+                        }
+                        (HttpReceiver::Server, field @ ("keepalive" | "shutdown")) => {
+                            format!("sv_http_rt::server_{field}()")
+                        }
+                        (HttpReceiver::Server, field @ ("max_body" | "timeout_ms")) => {
+                            format!("sv_http_rt::server_{field}()")
+                        }
+                        _ => return Ok(None),
+                    };
+                    return Ok(Some(access));
+                }
+                Ok(None)
+            }
+            _ => Ok(None),
+        }
+    }
+
+    fn http_value_receiver(&self, expression: &Expr) -> Result<Option<HttpReceiver>, String> {
+        Ok(self
+            .http_value_receiver_owned(expression)?
+            .map(|(receiver, _)| receiver))
+    }
+
+    /// Returns the receiver kind and a Rust expression for it, for expressions
+    /// whose static type is `Server`, `Response` or `Request`.
+    fn http_value_receiver_owned(
+        &self,
+        expression: &Expr,
+    ) -> Result<Option<(HttpReceiver, String)>, String> {
+        let kind = match expression.ty.as_ref() {
+            Some(Type::Server) => HttpReceiver::Server,
+            Some(Type::Response) => HttpReceiver::Response,
+            Some(Type::Request) => HttpReceiver::Request,
+            _ => return Ok(None),
+        };
+        // A `Name` with neither type nor binding is a module alias namespace.
+        if matches!(expression.kind, ExprKind::Name(_))
+            && expression.binding.is_none()
+            && !matches!(expression.ty, Some(Type::Server))
+        {
+            return Ok(None);
+        }
+        let text = if let Some(call) = self.http_builtin_expr(expression)? {
+            call
+        } else {
+            self.expr_for_http_receiver(expression)?
+        };
+        Ok(Some((kind, text)))
+    }
+
+    fn expr_for_http_receiver(&self, expression: &Expr) -> Result<String, String> {
+        match &expression.kind {
+            ExprKind::Name(_) => self.expr(expression),
+            ExprKind::Deref { value } => {
+                // `&mut Response` / `&mut Server` receiver.
+                let Some(ref_id) = value.binding else {
+                    return Err("内部错误：HTTP 引用接收者缺少绑定".into());
+                };
+                let info = self.binding(ref_id)?;
+                if matches!(info.ty, Type::Ref { .. }) {
+                    Ok(format!("(*{})", ident(ref_id)))
+                } else {
+                    self.expr(expression)
+                }
+            }
+            _ => self.expr(expression),
+        }
+    }
+
+    fn response_constructor_expr(&self, args: &[Expr]) -> Result<String, String> {
+        let mut status: Option<&Expr> = None;
+        let mut body: Option<&Expr> = None;
+        let mut body_hex: Option<&Expr> = None;
+        let mut next_positional = 0usize;
+        for arg in args {
+            if let ExprKind::Arg {
+                name: Some(keyword),
+                value,
+            } = &arg.kind
+            {
+                match keyword.as_str() {
+                    "status" => status = Some(value),
+                    "body" => body = Some(value),
+                    "body_hex" => body_hex = Some(value),
+                    other => {
+                        return Err(format!(
+                            "内部错误：Response 参数 `{other}` 未在语义阶段拒绝"
+                        ));
+                    }
+                }
+                continue;
+            }
+            match next_positional {
+                0 => status = Some(arg),
+                1 => body = Some(arg),
+                2 => body_hex = Some(arg),
+                _ => return Err("内部错误：Response 位置参数过多".into()),
+            }
+            next_positional += 1;
+        }
+        let status = status.ok_or_else(|| "内部错误：Response 缺少 status".to_string())?;
+        let status_text = self.expr(status)?;
+        let status_text = self.coerce(status_text, status.ty.as_ref(), &Type::I64)?;
+        if let Some(hex) = body_hex {
+            let hex_text = self.expr(hex)?;
+            Ok(format!(
+                "sv_http_rt::SvResponse::sv_from_hex({status_text}, &({hex_text}))"
+            ))
+        } else if let Some(body) = body {
+            let body_text = self.expr(body)?;
+            Ok(format!(
+                "sv_http_rt::SvResponse::sv_new({status_text}, {body_text})"
+            ))
+        } else {
+            Err("内部错误：Response 缺少 body 或 body_hex".into())
+        }
+    }
+
+    fn response_method_expr(
+        &self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<String, String> {
+        let Some((_, receiver)) = self.http_value_receiver_owned(object)? else {
+            return Err("内部错误：Response 方法接收者无效".into());
+        };
+        match method {
+            "header" => {
+                let name = self.expr(&args[0])?;
+                Ok(format!("({receiver}).sv_header(&({name}))"))
+            }
+            "set_header" => {
+                let name = self.expr(&args[0])?;
+                let value = self.expr(&args[1])?;
+                Ok(format!(
+                    "{{ ({receiver}).sv_set_header({name}, {value}); }}"
+                ))
+            }
+            "with_header" => {
+                let name = self.expr(&args[0])?;
+                let value = self.expr(&args[1])?;
+                Ok(format!("({receiver}).sv_with_header({name}, {value})"))
+            }
+            other => Err(format!("内部错误：未知 Response 方法 `{other}`")),
+        }
+    }
+
+    fn request_method_expr(
+        &self,
+        object: &Expr,
+        method: &str,
+        args: &[Expr],
+    ) -> Result<String, String> {
+        let Some((_, receiver)) = self.http_value_receiver_owned(object)? else {
+            return Err("内部错误：Request 方法接收者无效".into());
+        };
+        let name = self.expr(&args[0])?;
+        match method {
+            "header" | "get_header" => Ok(format!("({receiver}).sv_header(&({name}))")),
+            other => Err(format!("内部错误：未知 Request 方法 `{other}`")),
+        }
+    }
+
+    fn server_method_expr(&self, method: &str, args: &[Expr]) -> Result<String, String> {
+        match method {
+            "route" => {
+                let http_method = self.expr(&args[0])?;
+                let path = self.expr(&args[1])?;
+                let ExprKind::Name(handler) = &args[2].kind else {
+                    return Err("内部错误：route 处理器不是函数名".into());
+                };
+                let handler_ident = function_name(handler);
+                Ok(format!(
+                    "{{ let __sv_route_result = sv_http_rt::sv_http_add_route(&({http_method}), &({path}), alloc::boxed::Box::new(|__sv_route_req: sv_http_rt::SvRequest| -> sv_http_rt::SvResponse {{ {handler_ident}(__sv_route_req) }})); if let Err(__sv_route_message) = __sv_route_result {{ sv_task_rt::sv_task_raise(format!(\"Sylva http runtime error: {{}}\", __sv_route_message)); }} }}"
+                ))
+            }
+            "listen" => {
+                let address = self.expr(&args[0])?;
+                Ok(format!(
+                    "{{ let __sv_server = sv_http_rt::SvServer; if let Err(__sv_listen_message) = sv_http_rt::sv_server_listen(&__sv_server, &({address})) {{ sv_fail(&format!(\"Sylva http runtime error: {{}}\", __sv_listen_message)); }} }}"
+                ))
+            }
+            "shutdown" => Ok("sv_http_rt::sv_server_shutdown()".to_string()),
+            "reset" => Ok("sv_http_rt::sv_server_reset()".to_string()),
+            "debug_exchange" => {
+                let raw = self.expr(&args[0])?;
+                Ok(format!(
+                    "{{ let __sv_server = sv_http_rt::SvServer; sv_http_rt::sv_server_debug_exchange(&__sv_server, &({raw})) }}"
+                ))
+            }
+            other => Err(format!("内部错误：未知 Server 方法 `{other}`")),
+        }
     }
 
     fn print_expr(&self, args: &[Expr]) -> Result<String, String> {
@@ -1387,7 +1482,12 @@ fn expr_may_call_user_function(expression: &Expr) -> bool {
         ExprKind::Unary { value, .. }
         | ExprKind::Ref { value, .. }
         | ExprKind::Deref { value }
-        | ExprKind::Transpose { value } => expr_may_call_user_function(value),
+        | ExprKind::Transpose { value }
+        | ExprKind::Arg { value, .. } => expr_may_call_user_function(value),
+        ExprKind::Member { object, .. } => expr_may_call_user_function(object),
+        ExprKind::MethodCall { object, args, .. } => {
+            expr_may_call_user_function(object) || args.iter().any(expr_may_call_user_function)
+        }
         ExprKind::Binary { left, right, .. } => {
             expr_may_call_user_function(left) || expr_may_call_user_function(right)
         }
@@ -1462,6 +1562,10 @@ fn rust_type(ty: &Type) -> String {
         Type::String => "String".into(),
         Type::Void => "()".into(),
         Type::Tensor { .. } => "SvTensor".into(),
+        Type::Task { inner } => format!("sv_task_rt::SvTask<{}>", rust_type(inner)),
+        Type::Request => "sv_http_rt::SvRequest".into(),
+        Type::Response => "sv_http_rt::SvResponse".into(),
+        Type::Server => "sv_http_rt::SvServer".into(),
         Type::Ref { mutable, inner } => {
             if *mutable {
                 format!("&mut {}", rust_type(inner))
@@ -1469,7 +1573,17 @@ fn rust_type(ty: &Type) -> String {
                 format!("&{}", rust_type(inner))
             }
         }
+        Type::Handler | Type::Never => {
+            unreachable!("internal types cannot be named in generated bindings")
+        }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HttpReceiver {
+    Request,
+    Response,
+    Server,
 }
 
 fn tensor_dtype_suffix(dtype: &TensorDtype) -> &'static str {

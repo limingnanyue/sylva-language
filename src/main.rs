@@ -1,12 +1,16 @@
 mod ast;
 mod borrow;
 mod codegen;
+mod http_runtime;
 mod lexer;
 mod literal;
 mod parser;
+mod runtime_linux;
+mod runtime_windows;
 mod rust_codegen;
 mod semantic;
 mod shape;
+mod task_runtime;
 mod tensor_runtime;
 
 use std::env;
@@ -157,8 +161,11 @@ fn build_command(
             std::process::id(),
             unique_build_id()
         ));
-        fs::write(&rust_file, rust_codegen::generate_rust(checked)?)
-            .map_err(|e| format!("无法写入临时 Rust 源码：{e}"))?;
+        let generated = rust_codegen::generate_rust(checked)?;
+        if let Ok(dump) = env::var("SYLVA_DUMP_RUST") {
+            let _ = fs::write(dump, &generated);
+        }
+        fs::write(&rust_file, generated).map_err(|e| format!("无法写入临时 Rust 源码：{e}"))?;
         let status = invoke_rustc(&rustc, &rust_file, &output)
             .map_err(|e| format!("{e}；生成的 Rust 源码保留在 {}", rust_file.display()))?;
         (status, rust_file)
@@ -499,7 +506,7 @@ fn unique_build_id() -> String {
 }
 fn print_usage() {
     println!(
-        "Sylva {version} — Read and write like Python, control like Rust, run like C++.\n\n用法：\n  sylva --version\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认使用随附或本机的 Rust CPU 后端生成原生程序；指定 `--cc` 后使用可选 C11 标量后端。\nWindows x64 默认生成 .exe 和 PDB 调试符号；发布版无需单独安装 Rust 或 MSVC。\n支持：i32/i64/u32/u64/f32/f64/bool/string、引用与借用检查、函数、if/elif/else、while、range（含步长）、print、f-string、raw string，以及 Tensor[f32|f64, shape]、广播、@（含一维点积）、.T、zeros/ones/full/reshape/randn/set_seed、to_f32/to_f64、abs/sqrt/exp/log/sigmoid/tanh、sum/mean/relu/silu/softmax。\nTensor/随机 CPU 运行时仅支持默认 Rust 后端；C11 后端支持标量并会对 Tensor 或 set_seed 返回明确诊断。",
+        "Sylva {version} — Read and write like Python, control like Rust, run like C++.\n\n用法：\n  sylva --version\n  sylva check <source.syl>\n  sylva build <source.syl> [-o <output>] [--cc <compiler>] [--emit-c]\n  sylva run <source.syl> [-o <output>] [--cc <compiler>]\n\n默认使用随附或本机的 Rust CPU 后端生成原生程序；指定 `--cc` 后使用可选 C11 标量后端。\nWindows x64 默认生成 .exe 和 PDB 调试符号；发布版无需单独安装 Rust 或 MSVC。\n支持：i32/i64/u32/u64/f32/f64/bool/string、引用与借用检查、函数、if/elif/else、while、range（含步长）、print、f-string、raw string，以及 Tensor[f32|f64, shape]、广播、@（含一维点积）、.T、zeros/ones/full/reshape/randn/set_seed、to_f32/to_f64、abs/sqrt/exp/log/sigmoid/tanh、sum/mean/relu/silu/softmax。\nv0.3 新增：轻量协程 spawn/await/raise/sleep_ms/yield_now（单线程协作式调度）与内置模块 sylva.http（import sylva.http as http、from sylva.http import Request, Response, server；server.route/listen/shutdown/debug_exchange，Request/Response 访问器，404/405/500/400/408/413/431/501 等 HTTP/1.1 状态）。\nTensor/随机、协程与 sylva.http 运行时仅支持默认 Rust 后端；C11 后端支持标量并会对 Tensor、set_seed、协程或 HTTP 返回明确诊断。",
         version = env!("CARGO_PKG_VERSION")
     );
 }
