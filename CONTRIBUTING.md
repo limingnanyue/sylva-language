@@ -15,10 +15,10 @@
 
 ## 分支与推送规则
 
-1. 新开发分支必须使用 `beat/` 前缀，例如 `beat/v0.3-dev`、`beat/v0.3-http`；不得再创建 `codex/` 前缀的新分支。
-2. `main` 只保留稳定基线，禁止直接向 `main` 推送功能提交；功能开发从最新稳定基线创建 `beat/<版本>-<主题>` 分支。
-3. 开发分支通过门禁后可推送同名远端分支：`git push -u origin beat/v0.3-dev`；推送前运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test --all-targets`。
-4. 合并到 `main` 通过 Pull Request 完成，合并前必须通过 Windows/Linux CI；发布标签只在稳定提交上创建。
+1. `main` 用于已确定的新版本、稳定更新和漏洞修复；完成门禁并确认版本后可直接推送 `main`。
+2. 测试版本和新功能试验统一使用 `beat/` 前缀，例如 `beat/v0.3-dev`、`beat/v0.3-http`；不得再创建 `codex/` 前缀的新分支。
+3. `beat/*` 分支只推送测试版本，不直接合并到 `main`；测试通过并确定正式版本后，将稳定改动整理提交到 `main`。
+4. 推送前运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test --all-targets`；涉及发布时再运行 `scripts/package-windows.ps1`。
 5. 不提交 `dist/`、`target/`、`.exe`、`.pdb` 或临时文件；不得使用强制推送覆盖共享分支历史。
 
 ## 代码规范
