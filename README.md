@@ -2,7 +2,7 @@
 
 **Read and write like Python, control like Rust, run like C++.**
 
-Sylva 是一门 Windows 优先的静态编译语言。当前最新正式稳定版是 `v0.2.0`（Tensor CPU 正式版）：在保持 v0.1 标量语言、借用检查与独立 Windows 工具链的基础上，加入原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活；源码中的 `v0.2.1` 完整版补齐一维向量点积、随机初始化与可复现种子、显式 dtype 转换、基础数学/激活算子及 dtype 上下文传播，并作为 v0.3 的兼容基线。当前 `beat/v0.3-dev` 分支进入 **`0.3.0-test.1` 测试预发布**：新增单线程协作式协程（`spawn`/`await`/`raise`/`sleep_ms`/`yield_now`）与编译器内置 `sylva.http` HTTP/1.1 服务器（静态路由、请求/响应访问器、404/405/500/400/408/413/431/501/505 状态与大小/超时保护），详见下文与 [`docs/v0.3-plan.md`](docs/v0.3-plan.md)。
+Sylva 是一门 Windows 优先的静态编译语言。**当前最新正式稳定版是 `v0.2.1`**（Tensor CPU 完整版，2026-12-21 发布）：在 `v0.2.0` 的 v0.1 标量语言、借用检查、独立 Windows 工具链、原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活之上，补齐一维向量点积、随机初始化与可复现种子、显式 dtype 转换、基础数学/激活算子及 dtype 上下文传播。本分支（`beat/v0.3-dev`）处于 **`0.3.0-test.1` 测试预发布**：新增单线程协作式协程（`spawn`/`await`/`raise`/`sleep_ms`/`yield_now`）与编译器内置 `sylva.http` HTTP/1.1 服务器（静态路由、请求/响应访问器、404/405/500/400/408/413/431/501/505 状态与大小/超时保护），详见下文与 [`docs/v0.3-plan.md`](docs/v0.3-plan.md)。`v0.3` 尚未合并到 `main` 或发布正式稳定版。
 
 ## v0.3 测试预发布范围（`0.3.0-test.1`，`beat/v0.3-dev`）
 
@@ -15,7 +15,7 @@ Sylva 是一门 Windows 优先的静态编译语言。当前最新正式稳定�
 - **并发与协作**：每个连接是独立协作任务，处理器内 `sleep_ms`/`await` 不阻塞其他连接；`server.shutdown()` 在处理器内调用时当前响应仍完整送达，随后排空在途任务、输出停止消息并正常退出。Windows 服务端以非阻塞 Winsock + `WSAPoll` 轮询，Linux 以 `accept` 辅助线程把连接交给单线程协作调度器。
 - **示例与测试**：新增 `examples/http_hello.syl`、`examples/http_routes.syl`、`examples/tasks_demo.syl`；新增 `tests/http_tasks_cli.rs` 28 项集成测试（导入/类型/保留名诊断、路由校验、任务结果与失败传播、引用逃逸、`debug_exchange` 各类请求与错误、处理器 500 隔离、真实回环端到端、并发连接、408 超时/413 限制/提前断开、端口占用与 C 后端诊断）。连同既有 40 项，自动化测试总数为 68 项。
 - **限制**：`v0.3` 不实现 TLS/HTTPS、HTTP/2、WebSocket、分块传输编码、路径参数模板、JSON 标准库、中间件、静态文件托管、除 `sylva.http` 外的模块导入或包管理；C 后端（`--emit-c`/`--cc`）对协程与 `sylva.http` 程序返回“仅支持默认 Rust 后端”的明确诊断。Linux 生成运行时通过交叉目标类型检查，并由 GitHub Actions `ubuntu-latest` 实机运行全部 68 项测试通过（CI run 50659029895）；Windows 本机与 `windows-latest` 完成任务与回环 HTTP 验证。
-## v0.2.1 完整版范围（源码完成，待发布）
+## v0.2.1 正式稳定版范围
 
 - `@` 支持一维向量点积 `(K) @ (K) -> f32/f64`，覆盖 `f32` / `f64`、符号维度和已知秩动态维度；空向量返回 `0`，内维不匹配在编译期或运行期给出明确诊断。
 - 新增 `randn(d1, d2, ...)` CPU 标准正态初始化与 `set_seed(seed)` 可复现随机序列；未设置种子时每进程由系统熵初始化 xorshift64* PRNG，正态变换使用 Marsaglia polar，不引入额外 crate 或 DLL。
@@ -38,15 +38,15 @@ Sylva 是一门 Windows 优先的静态编译语言。当前最新正式稳定�
 - `examples/tensor_demo.syl` 完整 MLP 前向 Demo；`bench/` 提供矩阵乘、值复制、函数传参/返回、广播与分块转置 5 组可复现 CPU 基线。
 - 原有 v0.1 标量语言、区域借用检查、raw string、f-string、`.exe` + `.pdb` 与可选 C11 后端全部保留；C11 后端遇到 Tensor 时返回明确的不支持诊断。
 
-`v0.2.0` 是当前最新正式稳定版；上一稳定版本 `v0.1.1` 继续保留供已有项目使用。仓库源码中的 `v0.2.1` 已完成功能范围但尚未单独打标签；`v0.3` 正在 `beat/v0.3-dev` 上以 `0.3.0-test.1` 测试预发布迭代，待 Linux CI 实机门禁与发布验收后确定正式稳定版。v0.2 的稳定范围是 `f32` / `f64` CPU Tensor 与 v0.1 标量语言，不包含设备后端或自动微分。
+`v0.2.1` 是当前最新正式稳定版，`v0.2.0` 与 `v0.1.1` 作为上一稳定基线继续保留供已有项目使用。`v0.3` 正在 `beat/v0.3-dev` 上以 `0.3.0-test.1` 测试预发布迭代（Linux 实机 CI 已通过，待验收后确定正式稳定版）；本分支不改变 `v0.2.1` 稳定版内容。v0.2 的稳定范围是 `f32` / `f64` CPU Tensor 与 v0.1 标量语言，不包含设备后端或自动微分。
 
 ## 下载与使用（Windows x64）
 
-Windows x64 用户可下载当前最新正式稳定版 [v0.2.0 发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0)（`v0.2.1` 与 `v0.3` 测试预发布尚未发布预编译包，源码可从本仓库构建）：
+Windows x64 用户可下载当前最新正式稳定版 [v0.2.1 发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.1)（`v0.3.0-test.1` 作为测试预发布另行提供预发布包）：
 
-- `sylva-0.2.0-windows-x64.zip`：独立可用的编译器、Tensor CPU 运行时与内置编译工具链。
-- `sylva-0.2.0-windows-x64.zip.sha256`：压缩包 SHA-256。
-- `sylva-0.2.0-source.zip` / `.tar.gz`：正式版源码归档与校验文件。
+- `sylva-0.2.1-windows-x64.zip`：独立可用的编译器、Tensor CPU 运行时与内置编译工具链。
+- `sylva-0.2.1-windows-x64.zip.sha256`：压缩包 SHA-256。
+- `sylva-0.2.1-source.zip` / `.tar.gz`：正式版源码归档与校验文件。
 
 解压后无需安装 Rust、Cargo、Visual Studio 或 Windows SDK：
 
@@ -58,7 +58,7 @@ Windows x64 用户可下载当前最新正式稳定版 [v0.2.0 发布页](https:
 .\sylva.exe run .\examples\tasks_demo.syl
 ```
 
-上一稳定版本仍可查看 [v0.1.1 Release](https://github.com/limingnanyue/sylva-language/releases/tag/v0.1.1)。
+上一稳定版本仍可查看 [v0.2.0 Release](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0) 与 [v0.1.1 Release](https://github.com/limingnanyue/sylva-language/releases/tag/v0.1.1)。
 
 ## v0.3 快速上手：协程与 HTTP 服务
 

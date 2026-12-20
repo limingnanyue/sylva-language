@@ -1,6 +1,6 @@
 # Windows 使用与开发说明
 
-Windows x64 是 Sylva 的一等支持平台。当前已发布稳定版 `v0.2.0` 在 GitHub Release 提供解压即用的 `sylva-0.2.0-windows-x64.zip`，上一稳定版本为 `v0.1.1`；仓库源码已进入 `v0.3` 的 `0.3.0-test.1` 测试预发布（`beat/v0.3-dev` 分支），Windows 发布脚本会生成 `dist/sylva-0.3.0-test.1-windows-x64.zip`，尚未发布到 GitHub Releases。
+Windows x64 是 Sylva 的一等支持平台。**当前最新正式稳定版 `v0.2.1`** 在 GitHub Release 提供解压即用的 `sylva-0.2.1-windows-x64.zip`，上一稳定版本为 `v0.2.0` 与 `v0.1.1`。`v0.3` 处于 `0.3.0-test.1` 测试预发布（`beat/v0.3-dev` 分支），其 Windows 预发布包见 GitHub pre-release，尚未成为正式稳定版。
 
 ## 终端用户：使用正式版发布包
 

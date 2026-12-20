@@ -9,8 +9,8 @@
 - 便携验证（脚本在纯系统 `PATH`、清除 Rust/Cargo/MSVC 环境变量后对解压包自动执行）：`sylva --version` 显示 `sylva 0.3.0-test.1`；标量、Tensor Demo、Tensor 数学与 `tasks_demo.syl` 的 `check`/`run`；`http_hello.syl` 的 `check`/`build` 后在 `127.0.0.1:8080` 启动并发送真实 HTTP/1.1 GET `/`、GET `/health`（含 `X-Sylva-Health: ok`）、GET `/missing`（404），随后结束服务器进程；生成的 `.exe` 均带 `.pdb`。
 - Linux 实机门禁：GitHub Actions `ubuntu-latest` 运行 `cargo fmt --check`（通过）、`cargo clippy --all-targets -- -D warnings`（通过）、`cargo test --all-targets`（68 项全部通过，含真实回环 HTTP、并发连接、408 超时、413 限制、提前断开、处理器故障隔离与优雅关闭）与 `cargo build --release`（通过）。CI run `50659029895`（`f0bbf26`）；`windows-latest` 任务同时全部通过。此前以 `rustc --target x86_64-unknown-linux-gnu --emit=metadata` 做的交叉类型检查作为静态前置验证。
 - 源码归档：`sylva-0.3.0-test.1-source.zip`、`sylva-0.3.0-test.1-source.tar.gz` 及 `.sha256`，由 `git archive` 对 `v0.3.0-test.1` 标签生成（`--prefix=sylva-0.3.0-test.1/`）。
-- GitHub 发布：`beat/v0.3-dev` 分支与 `v0.3.0-test.1` 标签推送；GitHub **pre-release**（`prerelease=true`、不设为 Latest）上传 `sylva-0.3.0-test.1-windows-x64.zip` 与 `.sha256`、`sylva-0.3.0-test.1-source.zip` / `.tar.gz` 与各自 `.sha256`。Release Notes 注明测试预发布性质、68 项测试、Windows 便携与 Linux CI 结果、已知限制（无 TLS/HTTP2/WebSocket/分块编码/路径模板等）。
-- 不发布正式稳定版：`v0.3.0` 正式版需完成后续验收与缺陷收敛后，将稳定改动整理到 `main` 并发布正式 Release（`prerelease=false`、Latest）；`v0.2.1` 继续作为当前正式稳定版保留。
+- GitHub 发布：`beat/v0.3-dev` 分支与 `v0.3.0-test.1` 标签已推送；GitHub **pre-release**（`prerelease=true`、不设为 Latest）上传 `sylva-0.3.0-test.1-windows-x64.zip` 与 `.sha256`、`sylva-0.3.0-test.1-source.zip` / `.tar.gz` 与各自 `.sha256`。Release Notes 注明测试预发布性质、68 项测试、Windows 便携与 Linux CI 结果、已知限制（无 TLS/HTTP2/WebSocket/分块编码/路径模板等）。
+- 不发布正式稳定版：`v0.3.0` 正式版需完成后续验收与缺陷收敛后，将稳定改动整理到 `main` 并发布正式 Release（`prerelease=false`、Latest）；`v0.2.1` 继续作为当前正式稳定版保留。已发布的 `v0.3.0-test.1` 为测试预发布（`prerelease=true`），不是正式稳定版。
 
 ## v0.2.1 正式稳定版发布记录（2026-12-21）
 
