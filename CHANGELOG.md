@@ -1,6 +1,43 @@
 # 更新日志
 
-本项目遵循语义化版本号。v0.1.0 是 Sylva 首个正式发布的语言原型版本，v0.1.1 为同日发布的问题修复版本；v0.2.0 是当前最新稳定正式版，v0.2.0-test.1 至 test.4 为正式版前测试预发布。仓库当前源码已完成 v0.2.1 完整版范围，尚未发布；v0.3 开发计划已冻结于 `docs/v0.3-plan.md`。
+本项目遵循语义化版本号。v0.1.0 是 Sylva 首个正式发布的语言原型版本，v0.1.1 为同日发布的问题修复版本；v0.2.0 是当前最新稳定正式版，v0.2.0-test.1 至 test.4 为正式版前测试预发布。v0.2.1 完整版源码已完成并作为 v0.3 的兼容基线（`0a3eefb`），尚未单独打标签发布。当前分支 `beat/v0.3-dev` 进入 `0.3.0-test.1` 测试预发布：新增轻量协程调度与内置 `sylva.http` HTTP/1.1 服务器。
+
+## [0.3.0-test.1] - 2026-12-21（测试预发布）
+
+### 协程与任务调度
+
+- 新增单线程协作式协程：`spawn(expr)` 创建任务并入队并返回 `Task[T]` 句柄，`await(task)` 挂起当前任务直到目标任务完成并取回结果，`raise(message)` 使当前任务失败，`sleep_ms(ms)` 协作等待至少指定毫秒，`yield_now()` 让出到就绪队列末尾。内建函数不可重定义，`await` 为保留关键字。
+- `Task[T]` 可作为变量、参数与返回类型；任务表达式为 `void` 时得到 `Task[void]`；结果按值移动，重复 `await` 同一已完成句柄会明确报错。任务句柄可直接丢弃（分离任务），调度器在程序退出前排空就绪队列。
+- 失败传播：任务内 `raise` 或等待失败子任务会把当前任务标记为失败并唤醒等待者；`await` 链逐级传播原因，顶层 `await` 失败输出 `Sylva task runtime error: 等待任务失败：<原因>` 并以状态码 1 退出；未被等待的失败任务在退出清理时报告并以状态码 1 退出。
+- 借用检查新增任务边界规则：`spawn(&x)`、`spawn(&mut x)`、`spawn(*r)`、`spawn(r)`、`spawn(f(&mut x))` 以及 `spawn` 表达式中对已捕获引用变量的读取都会在编译期报“任务边界只能按值捕获”；`Task[T]` 不允许引用结果类型。
+- Windows 生成程序继续使用 `no_std + alloc`，在 `kernel32` 上以 fiber（`ConvertThreadToFiber`/`CreateFiber`/`SwitchToFiber`/`DeleteFiber`）实现上下文切换；Linux 生成程序使用 glibc `ucontext`（`getcontext`/`makecontext`/`swapcontext`）。调度器为每任务 1 MiB 独立栈、FIFO 就绪队列与每轮公平调度；驱动者上下文使用栈式记录，允许任务内部驱动调度轮次（例如 `spawn(server.listen(...))`）而不丢失外层 `await`。不引入第三方 crate、线程或抢占。
+
+### 模块导入与 `sylva.http`
+
+- 新增顶层模块导入语法：`import sylva.http`、`import sylva.http as http`、`from sylva.http import Request, Response, Server, server`，并支持 `as` 别名（含 `Response as R` 等类型别名与 `server as srv`）；`import` 仅允许出现在文件顶层。未知模块、未知导出、重复导入与别名冲突均有带源码位置的编译期诊断。v0.3 只内置 `sylva.http`，不实现磁盘模块或包解析。
+- 新增 `Request`、`Response`、`Server` 句柄类型与 `server` 零大小单例；`server` 可访问 `route`、`listen`、`shutdown`、`reset`、`debug_exchange` 方法以及 `routes`、`max_body`、`timeout_ms`、`keepalive`、`shutdown` 属性，其中 `max_body`/`timeout_ms`/`keepalive` 可赋值（越界字面量编译期拒绝）。
+- `server.route(method, path, handler)` 注册静态路由：方法限定为 `GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS`，路径必须以 `/` 开头且为静态；处理器必须是签名为 `(Request) -> Response` 的已定义函数名；字面量重复路由在 `check` 阶段报错，运行期注册冲突通过任务错误报告。
+- `Request` 暴露 `method`、`path`（已分离查询串并解码百分号转义）、`query`、`version`、`target`、`peer`、`body`、`body_hex`、`body_len` 与 `header(name)`/`get_header(name)`；`Response` 支持关键字/位置构造 `Response(status=200, body="...")` 与二进制 `body_hex="..."`，提供 `status`、`body`、`body_hex`、`body_len`、`header(name)`、`set_header(name, value)`、`with_header(name, value)`。
+- 实现 HTTP/1.1 最小服务器：`Content-Length` 请求体、`Connection: close`/`keep-alive`（默认保持，`5xx` 与框架错误页关闭连接）、`HEAD` 无体响应、`Expect: 100-continue`、`Host` 校验、静态路由匹配、`404 Not Found`、`405 Method Not Allowed`（带 `Allow`）、`500 Internal Server Error`、`400 Bad Request`、`408 Request Timeout`、`413 Payload Too Large`、`414 URI Too Long`、`431 Request Header Fields Too Large`、`501 Not Implemented`（未知方法、`Transfer-Encoding`）、`505 HTTP Version Not Supported`。框架错误页为 `text/plain; charset=utf-8`，状态文本覆盖常见状态码。
+- 请求解析采用有界缓冲与显式上限：请求行 ≤ 4096 字节、单头行 ≤ 8192 字节、头数量 ≤ 100、头块总计 ≤ 32 KiB、请求体默认 65536 字节（`server.max_body` 可调，硬上限 16 MiB）；`Content-Length` 在读取请求体前校验，重复且不一致的值、非法字符、头名空白、控制字符、孤立 CR、百分号转义错误等畸形输入一律返回对应 4xx 诊断而非 panic。
+- 每个连接由协作任务处理，每个请求的处理器在独立子任务中运行：处理器内 `raise(...)` 或失败 `await` 返回 `500`、把路由与原因写入标准错误并隔离故障任务，服务器继续服务其他连接；`sleep_ms` 等等待不阻塞其他连接；`server.shutdown()`（可在处理器内调用）停止接受新连接、排空在途请求后让 `listen` 正常返回并打印停止消息。
+- `server.debug_exchange(raw_request)` 在内存中执行完整解析/路由/处理器/序列化流程，便于无套接字确定性测试；`server.reset()` 清空路由并恢复默认配置。
+- Windows 运行时在 `no_std + alloc` 中通过 `raw-dylib` 链接 `ws2_32.dll`，以非阻塞套接字 + `WSAPoll` 轮询实现监听与连接读取/写入，并补充 `__chkstk` 栈探测例程；Linux 运行时使用 `std::net` 非阻塞流，`accept` 由辅助线程投递到协作调度器。绑定失败（端口占用、地址无效、权限等）输出包含地址与系统错误码的 `Sylva http runtime error: 无法监听 ...` 并以状态码 1 退出；空闲连接静默关闭、不完整请求头/体超时返回 `408`、发送中途断开不会崩溃。
+- 可选 C11 后端对使用 `spawn`/`await`/`raise`/`sleep_ms`/`yield_now` 或 `sylva.http` 的程序返回“仅支持默认 Rust 后端”的明确诊断，不生成 C 文件；既有标量 C 后端路径保持不变。
+
+### 示例、测试与文档
+
+- 新增 `examples/http_hello.syl`（`GET /` 返回 `Hello Sylva`，`GET /health` 返回稳定状态与自定义响应头）、`examples/http_routes.syl`（GET/POST、查询串、请求头、请求体、URI 解码与 `server.max_body`/`timeout_ms` 配置、`shutdown` 路由）与 `examples/tasks_demo.syl`（`spawn`/`await`/`yield_now`/`sleep_ms`、Tensor 任务与分离任务）。
+- 新增 `tests/http_tasks_cli.rs`：28 项 v0.3 集成测试覆盖导入与保留名诊断、路由注册校验、`Request`/`Response`/`server` 类型检查、任务结果与协作调度、嵌套 `await`、失败传播与未等待失败报告、引用逃逸拒绝、`debug_exchange` 路由/请求头/二进制与 UTF-8/`HEAD`/204/`set_header`/`with_header`、畸形请求与 408/413/414/431/501/505、处理器 500 隔离、真实回环套接字上的路由与优雅关闭、并发连接协作、超时/提前断开/大小上限、端口占用错误与 C 后端诊断。连同既有 40 项，自动化测试总数为 68 项（6 项单元/代码生成、16 项编译器/CLI、18 项 Tensor CLI、28 项 HTTP/协程 CLI）。
+- `docs/language.md` 增补第 7–10 节：模块导入、协程任务（内建语义、借用边界、调度模型）、`sylva.http` API 与 HTTP/1.1 行为/限制；同步更新 `docs/stdlib.md`、`docs/targets.md`、`docs/release-checklist.md`、`docs/v0.3-plan.md`、`README.md`、`ROADMAP.md`、`examples/README.md` 与 CLI `--help`。
+- 版本号进入 `0.3.0-test.1`；Windows 独立发布包脚本继续产出 `dist/sylva-0.3.0-test.1-windows-x64.zip`，并在纯系统 `PATH` 下验证标量、Tensor 与 v0.3 协程/HTTP 示例。
+
+### 已知限制
+
+- `sylva.http` 为单线程协作式最小服务器：不实现 TLS/HTTPS、HTTP/2、WebSocket、分块请求/响应编码、反向代理、路径参数模板、JSON 标准库、中间件、静态文件托管与跨进程共享监听。
+- Linux 运行时通过 `x86_64-unknown-linux-gnu` 目标的类型检查与 GitHub Actions CI 验证；本机为 Windows 主机，未在本地 Linux 内核上直接运行。
+- `spawn(expr)` 在任务首次被调度时求值；没有显式捕获列表，闭包不能作为值传递。除 `sylva.http` 外尚无其它模块导入。
+- 处理器不能直接读取原始套接字或进行流式读写；响应体在内存中完整构造（发送超时 15 秒）。`Response` 构造暂不支持 `headers=` 参数，需用 `with_header`/`set_header`。
 
 ## [0.2.1] - 2026-12-20（待发布）
 

@@ -1,6 +1,6 @@
 # 贡献指南
 
-感谢你愿意为 Sylva 做贡献。v0.2.0 是当前已发布的 Tensor CPU 稳定版，v0.1.1 是上一稳定基线；仓库源码已完成 v0.2.1 完整版功能范围，当前进入发布验证阶段。项目仍处于早期阶段，提交前请确认改动符合当前实现范围，并避免把未实现的语言特性描述成可用功能。
+感谢你愿意为 Sylva 做贡献。v0.2.0 是当前已发布的稳定版，v0.1.1 是上一稳定基线；仓库源码已完成 v0.2.1 完整版并进入 v0.3 的 `0.3.0-test.1` 测试预发布阶段（轻量协程、模块导入与内置 `sylva.http` 服务器，计划见 `docs/v0.3-plan.md`）。项目仍处于早期阶段，提交前请确认改动符合当前实现范围，并避免把未实现的语言特性描述成可用功能。
 
 ## 开发环境
 
@@ -26,7 +26,8 @@
 - 使用 `cargo fmt` 格式化 Rust 代码，并保持 `cargo check` 与 `clippy -D warnings` 无警告。
 - 解析、类型检查或借用检查失败时，提供源文件行列与具体的中文原因。
 - 新增语法或类型规则时同步更新语言手册、更新日志和可运行示例。
-- 新增标量代码生成能力时同步更新 Rust 后端与可选的 C 后端；v0.2 的 Tensor 仅支持默认 Rust CPU 后端，C 后端必须返回明确诊断而不是生成错误代码。
+- 新增标量代码生成能力时同步更新 Rust 后端与可选的 C 后端；v0.3 的 Tensor、协程内建与 `sylva.http` 仅支持默认 Rust 后端，C 后端必须返回明确诊断而不是生成错误代码。
+- 涉及运行时模板（`src/task_runtime.rs`、`src/http_runtime.rs`、`src/runtime_windows.rs`、`src/runtime_linux.rs`）时，请同时检查 Windows 与 Linux 两条 `cfg` 路径；Linux 生成代码可用 `rustc --target x86_64-unknown-linux-gnu --emit=metadata` 做类型检查，实机回环由 CI 的 `ubuntu-latest` 任务验证。
 - 测试应覆盖用户可观察的行为、边界条件、借用冲突或错误诊断，避免只重复实现细节。
 - 不提交构建目录、可执行文件、PDB、临时 C/Rust 文件、密钥、个人路径或本地机器配置。
 
@@ -34,7 +35,7 @@
 
 1. 先搜索[已有 Issue](https://github.com/limingnanyue/sylva-language/issues)，确认没有重复讨论。
 2. 缺陷报告请提供最小 `.syl` 示例、预期行为、实际行为、`sylva --version` 和宿主平台；请勿附带密钥或私密数据。
-3. 功能讨论请说明使用场景、语法或 CLI 变化，以及是否属于当前 v0.2 系列范围（v0.2.0 已发布，v0.2.1 完整版已完成功能范围并进入发布验证）。
+3. 功能讨论请说明使用场景、语法或 CLI 变化，以及是否属于当前 v0.3 系列范围（`v0.2.0` 已发布，`0.3.0-test.1` 为 `beat/v0.3-dev` 上的测试预发布，正式稳定版待 Linux CI 与发布验收）。
 4. Pull Request 请保持主题聚焦，描述问题、行为变化、实现影响和验证命令，并关联相关 Issue。
 5. 提交前运行 `cargo fmt --check`、`cargo clippy --all-targets -- -D warnings` 与 `cargo test`；涉及发布或平台时再运行 `scripts/package-windows.ps1`。
 
