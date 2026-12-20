@@ -226,11 +226,24 @@ if (-not $SkipSmokeTest) {
         if ($LASTEXITCODE -ne 0 -or $tensorDirect -notmatch 'batch_sum=2') {
             throw "独立生成的 Tensor 程序直接运行失败：$tensorDirect"
         }
+        $mathSource = Join-Path $extracted 'examples\tensor_math.syl'
+        $mathCheck = (& $portableCompiler check $mathSource 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $mathCheck -notmatch '检查通过') {
+            throw "独立包 Tensor 数学 check 验证失败：$mathCheck"
+        }
+        $mathExe = Join-Path $smokeDir 'Tensor 数学.exe'
+        $mathRun = (& $portableCompiler run $mathSource -o $mathExe 2>&1 | Out-String)
+        if ($LASTEXITCODE -ne 0 -or $mathRun -notmatch 'tensor<f64, \(4\)>' -or $mathRun -notmatch 'mean=') {
+            throw "独立包 Tensor 数学 run 验证失败：$mathRun"
+        }
+        if (-not (Test-Path -LiteralPath $mathExe -PathType Leaf)) { throw '独立包 Tensor 数学示例未生成 .exe' }
+        $mathPdb = [IO.Path]::ChangeExtension($mathExe, '.pdb')
+        if (-not (Test-Path -LiteralPath $mathPdb -PathType Leaf)) { throw '独立包 Tensor 数学示例未生成 .pdb' }
         $unexpected = @(Get-ChildItem -LiteralPath $extracted -Recurse -File | Where-Object {
             $_.Name -eq 'Sylva_语言项目_PRD.docx' -or $_.FullName -match '\\\.git\\' -or $_.FullName -match '\\target\\'
         })
         if ($unexpected.Count -gt 0) { throw "发布包包含禁止内容：$($unexpected[0].FullName)" }
-        Write-Host "便携验证通过：纯 Windows PATH 环境下标量与 Tensor Demo 均可 check/build/run，已生成 exe 与 PDB。"
+        Write-Host "便携验证通过：纯 Windows PATH 环境下标量、Tensor Demo 与 Tensor 数学示例均可 check/run，已生成 exe 与 PDB。"
     } finally {
         foreach ($name in $envNames) {
             if ($null -ne $savedEnv[$name]) {

@@ -1,6 +1,6 @@
 # Windows 使用与开发说明
 
-Windows x64 是 Sylva `v0.2.0` Tensor CPU 正式版的一等支持平台。GitHub Release 提供解压即用的 `sylva-0.2.0-windows-x64.zip`；上一稳定版本为 `v0.1.1`。
+Windows x64 是 Sylva Tensor CPU 的一等支持平台。当前已发布稳定版 `v0.2.0` 在 GitHub Release 提供解压即用的 `sylva-0.2.0-windows-x64.zip`，上一稳定版本为 `v0.1.1`；仓库源码当前已完成 `v0.2.1` 完整版功能范围，尚未生成新的预编译发布包。
 
 ## 终端用户：使用正式版发布包
 
@@ -72,7 +72,7 @@ pwsh -NoProfile -File .\scripts\package-windows.ps1
 
 支持 `cl.exe`、`clang-cl.exe` 及类 Unix `clang`/`gcc` 参数形式。C 后端是标量程序的辅助能力，默认 Rust CPU 后端才是 Tensor 的主路径：
 
-- 含 Tensor 的程序使用 `--emit-c` 或 `--cc` 会得到“Tensor CPU 运算在 v0.2 仅支持默认 Rust 后端”的明确诊断。
+- 含 Tensor 或 `set_seed` 的程序使用 `--emit-c` 或 `--cc` 会得到“Tensor/随机 CPU 运行时在 v0.2 仅支持默认 Rust 后端”的明确诊断。
 - C 后端尚未进行不同编译器版本之间的完整语义一致性认证，并沿用 C 编译器对函数实参/二元操作数的求值顺序。涉及同一变量副作用且依赖顺序的程序请使用默认 Rust 后端。
 
 ## 已知平台边界

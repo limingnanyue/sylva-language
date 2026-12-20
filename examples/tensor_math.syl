@@ -1,0 +1,15 @@
+# v0.2 Tensor CPU math, dtype conversion and reproducible random initialization.
+set_seed(2026)
+let raw: Tensor[f32, (2, 3)] = randn(2, 3)
+let wide: Tensor[f64, (2, 3)] = to_f64(raw)
+let roots: Tensor[f64, (4)] = [0.25, 1.0, 2.25, 4.0]
+let signed: Tensor[f32, (4)] = [-2.0, -0.0, 3.0, -4.0]
+
+print(sqrt(roots))
+print(abs(signed))
+print(sigmoid([-2.0, -0.5, 0.5, 2.0]))
+print(tanh([-2.0, -0.5, 0.5, 2.0]))
+print(exp([0.0, 1.0]))
+print(log([1.0, 2.718281828459045]))
+print(f"mean={mean(wide)}")
+print(to_f32(wide))

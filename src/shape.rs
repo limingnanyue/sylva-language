@@ -7,6 +7,12 @@ pub struct ShapeError {
     message: String,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MatmulShape {
+    Scalar,
+    Tensor(TensorShape),
+}
+
 impl ShapeError {
     pub fn new(message: impl Into<String>) -> Self {
         Self {
@@ -126,26 +132,22 @@ fn inner_dims_compatible(left: &DimSpec, right: &DimSpec) -> bool {
     left == right || *left == DimSpec::Dynamic || *right == DimSpec::Dynamic
 }
 
-pub fn matmul_shape(left: &TensorShape, right: &TensorShape) -> Result<TensorShape, ShapeError> {
+pub fn matmul_shape(left: &TensorShape, right: &TensorShape) -> Result<MatmulShape, ShapeError> {
     if matches!(left, TensorShape::DynamicAny) || matches!(right, TensorShape::DynamicAny) {
-        return Ok(TensorShape::DynamicAny);
+        return Ok(MatmulShape::Tensor(TensorShape::DynamicAny));
     }
     let (TensorShape::Known(left_dims), TensorShape::Known(right_dims)) = (left, right) else {
         unreachable!()
     };
     let (result_dims, inner_left, inner_right) = match (left_dims.as_slice(), right_dims.as_slice())
     {
-        ([m, k1], [k2, n]) => (vec![m.clone(), n.clone()], k1, k2),
-        ([k1], [k2, n]) => (vec![n.clone()], k1, k2),
-        ([m, k1], [k2]) => (vec![m.clone()], k1, k2),
-        ([_], [_]) => {
-            return Err(ShapeError::new(
-                "一维点积 @ 在 v0.2暂不支持；请把其中一个操作数表示为二维矩阵",
-            ))
-        }
+        ([m, k1], [k2, n]) => (Some(vec![m.clone(), n.clone()]), k1, k2),
+        ([k1], [k2, n]) => (Some(vec![n.clone()]), k1, k2),
+        ([m, k1], [k2]) => (Some(vec![m.clone()]), k1, k2),
+        ([k1], [k2]) => (None, k1, k2),
         _ => {
             return Err(ShapeError::new(format!(
-                "v0.2 @ 仅支持二维矩阵乘及一维向量与二维矩阵相乘，收到 {left} 与 {right}"
+                "v0.2 @ 仅支持一维点积、二维矩阵乘及一维向量与二维矩阵相乘，收到 {left} 与 {right}"
             )))
         }
     };
@@ -154,7 +156,10 @@ pub fn matmul_shape(left: &TensorShape, right: &TensorShape) -> Result<TensorSha
             "矩阵乘法 {left} @ {right} 的内维不匹配：{inner_left} 与 {inner_right} 无法证明相等"
         )));
     }
-    Ok(TensorShape::Known(result_dims))
+    Ok(match result_dims {
+        Some(dims) => MatmulShape::Tensor(TensorShape::Known(dims)),
+        None => MatmulShape::Scalar,
+    })
 }
 
 pub fn transpose_shape(shape: &TensorShape) -> Result<TensorShape, ShapeError> {
@@ -443,22 +448,31 @@ mod tests {
     fn checks_matmul_shapes() {
         assert_eq!(
             matmul_shape(&static_shape(&[2, 3]), &static_shape(&[3, 4])).unwrap(),
-            static_shape(&[2, 4])
+            MatmulShape::Tensor(static_shape(&[2, 4]))
         );
         assert_eq!(
             matmul_shape(&static_shape(&[3]), &static_shape(&[3, 4])).unwrap(),
-            static_shape(&[4])
+            MatmulShape::Tensor(static_shape(&[4]))
         );
         assert_eq!(
             matmul_shape(&static_shape(&[2, 3]), &static_shape(&[3])).unwrap(),
-            static_shape(&[2])
+            MatmulShape::Tensor(static_shape(&[2]))
+        );
+        assert_eq!(
+            matmul_shape(&static_shape(&[3]), &static_shape(&[3])).unwrap(),
+            MatmulShape::Scalar
         );
         assert!(matmul_shape(&static_shape(&[2, 3]), &static_shape(&[4, 5])).is_err());
-        assert!(matmul_shape(&static_shape(&[3]), &static_shape(&[3])).is_err());
+        assert!(matmul_shape(&static_shape(&[3]), &static_shape(&[4])).is_err());
         assert_eq!(
             matmul_shape(&symbolic_shape(&["M", "K"]), &symbolic_shape(&["K", "N"])).unwrap(),
-            symbolic_shape(&["M", "N"])
+            MatmulShape::Tensor(symbolic_shape(&["M", "N"]))
         );
+        assert_eq!(
+            matmul_shape(&symbolic_shape(&["K"]), &symbolic_shape(&["K"])).unwrap(),
+            MatmulShape::Scalar
+        );
+        assert!(matmul_shape(&symbolic_shape(&["K"]), &symbolic_shape(&["J"])).is_err());
         assert!(matmul_shape(&symbolic_shape(&["M", "K"]), &symbolic_shape(&["J", "N"])).is_err());
     }
 

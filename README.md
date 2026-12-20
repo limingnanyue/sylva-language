@@ -2,7 +2,16 @@
 
 **Read and write like Python, control like Rust, run like C++.**
 
-Sylva 是一门 Windows 优先的静态编译语言。当前 `v0.2.0` 是稳定 Tensor CPU 正式版：在保持 v0.1 标量语言、借用检查与独立 Windows 工具链的基础上，加入原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活。
+Sylva 是一门 Windows 优先的静态编译语言。已发布的最新稳定版 `v0.2.0` 是 Tensor CPU 正式版：在保持 v0.1 标量语言、借用检查与独立 Windows 工具链的基础上，加入原生 Tensor、形状校验、广播、基础算子、矩阵乘、转置、归约与激活。当前源码已完成 `v0.2.1` 完整版范围，补齐一维向量点积、随机初始化与可复现种子、显式 dtype 转换、基础数学/激活算子及 dtype 上下文传播；`v0.3` 开发计划已冻结，详见 [`docs/v0.3-plan.md`](docs/v0.3-plan.md)。
+
+## v0.2.1 完整版范围（源码完成，待发布）
+
+- `@` 支持一维向量点积 `(K) @ (K) -> f32/f64`，覆盖 `f32` / `f64`、符号维度和已知秩动态维度；空向量返回 `0`，内维不匹配在编译期或运行期给出明确诊断。
+- 新增 `randn(d1, d2, ...)` CPU 标准正态初始化与 `set_seed(seed)` 可复现随机序列；未设置种子时每进程由系统熵初始化 xorshift64* PRNG，正态变换使用 Marsaglia polar，不引入额外 crate 或 DLL。
+- 新增显式 `to_f32(x)` / `to_f64(x)`，同时支持标量与 Tensor；混用 dtype 时可通过转换参与算术、`@` 和函数调用。
+- 新增 Tensor 数学/激活内建 `abs`、`sqrt`、`exp`、`log`、`sigmoid`、`tanh`，与 `relu/silu/softmax` 一起构成完整的 CPU 基础算子集。
+- 修复 Tensor dtype 上下文传播：`reshape(full(...))`、带 `f64` 标注的二元表达式、`@` 两侧的转换/字面量推断及 `full` 中的一元 `+/-` 填充值均能正确选择或保留 dtype。
+- 新增 `examples/tensor_math.syl`；自动化测试总数增至 40 项（6 项单元/代码生成、16 项编译器/CLI、18 项 Tensor CLI）。
 
 ## v0.2.0 更新亮点
 
@@ -18,11 +27,11 @@ Sylva 是一门 Windows 优先的静态编译语言。当前 `v0.2.0` 是稳定 
 - `examples/tensor_demo.syl` 完整 MLP 前向 Demo；`bench/` 提供矩阵乘、值复制、函数传参/返回、广播与分块转置 5 组可复现 CPU 基线。
 - 原有 v0.1 标量语言、区域借用检查、raw string、f-string、`.exe` + `.pdb` 与可选 C11 后端全部保留；C11 后端遇到 Tensor 时返回明确的不支持诊断。
 
-`v0.2.0` 已从测试预发布阶段转入正式稳定发布；上一稳定版本 `v0.1.1` 继续保留供已有项目使用。v0.2 的稳定范围是 `f32` / `f64` CPU Tensor 与 v0.1 标量语言，不包含尚未实现的设备后端、自动微分或模块系统。
+`v0.2.0` 是当前最新正式稳定版；上一稳定版本 `v0.1.1` 继续保留供已有项目使用。仓库源码中的 `v0.2.1` 已完成功能范围，但尚未生成 GitHub 标签与正式发布包。v0.2 的稳定范围仍是 `f32` / `f64` CPU Tensor 与 v0.1 标量语言，不包含尚未实现的设备后端、自动微分或模块系统。
 
 ## 下载与使用（Windows x64）
 
-Windows x64 用户请前往 [v0.2.0 正式发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0) 下载：
+Windows x64 用户可下载当前最新稳定版 [v0.2.0 正式发布页](https://github.com/limingnanyue/sylva-language/releases/tag/v0.2.0)（`v0.2.1` 尚未发布预编译包，源码可从本仓库构建）：
 
 - `sylva-0.2.0-windows-x64.zip`：独立可用的编译器、Tensor CPU 运行时与内置编译工具链。
 - `sylva-0.2.0-windows-x64.zip.sha256`：压缩包 SHA-256。
@@ -62,6 +71,18 @@ tensor<f32, (2, 2)>
 [[5, 7],
  [11, 13]]
 ```
+
+一维向量点积直接返回与 Tensor dtype 一致的标量；`randn(3, 2)` 生成标准正态分布的 CPU Tensor；`set_seed` 可固定随机序列，`to_f32`/`to_f64` 可显式转换 dtype：
+
+```sylva
+let score: f32 = [1, 2, 3] @ [4, 5, 6]     # 32
+set_seed(2026)
+let weights: Tensor[f32, (3, 2)] = randn(3, 2)
+let normalized = tanh(to_f64([-1.0, 0.0, 1.0]))
+print(weights, normalized)
+```
+
+`randn` 默认在每次进程启动时从系统熵源初始化随机状态；调用 `set_seed` 后，随后的 `randn` 序列可复现。`abs/sqrt/exp/log/sigmoid/tanh` 与 `relu/silu/softmax` 共同提供 CPU 基础数学与激活算子。
 
 完整 Tensor 语法、dtype 规则、广播/矩阵乘规则和动态形状错误行为见[语言手册](docs/language.md)，v0.2 范围与实现记录见 [docs/v0.2-plan.md](docs/v0.2-plan.md)。
 
@@ -112,9 +133,9 @@ pwsh -NoProfile -File .\scripts\package-windows.ps1
 ## v0.2 已实现范围与边界
 
 - Tensor 仅支持 `f32` 与 `f64`；整数/布尔 Tensor、稀疏张量、复杂切片与视图别名尚未实现。
-- Tensor 运算仅支持默认 Rust CPU 后端；可选 C11 后端会返回明确诊断。
-- `.T` 仅支持二维 Tensor；`@` 支持 2D×2D、1D×2D、2D×1D，不支持 1D·1D 点积与高维批量矩阵乘。
-- 尚未实现 GPU/NPU、`backward` 自动微分、算子融合、MLIR/LLVM 内建后端、`randn`/设备参数、Wasm、GUI、HTTP、数据库、FFI、包管理与 LSP。
+- Tensor/随机运算仅支持默认 Rust CPU 后端；可选 C11 后端会返回明确诊断。
+- `.T` 仅支持二维 Tensor；`@` 支持 1D×1D 点积、2D×2D、1D×2D、2D×1D，不支持高维批量矩阵乘。一维点积要求两侧静态秩为 1（维度本身可为符号或运行期动态）；完全未知秩 `Tensor[f32, *]` 的 `@` 仍按动态 Tensor 结果处理，运行期若实际为两个向量会明确拒绝标量点积。
+- 尚未实现 GPU/NPU、`backward` 自动微分、算子融合、MLIR/LLVM 内建后端、设备参数、Wasm、GUI、HTTP、数据库、FFI、包管理与 LSP。
 - 编译器仍由 Rust 引导实现；中长期目标为 Sylva 自举与 LLVM/MLIR 后端。
 
 完整限制见[更新日志](CHANGELOG.md)与[语言手册](docs/language.md)。
@@ -125,7 +146,7 @@ pwsh -NoProfile -File .\scripts\package-windows.ps1
 - `examples/`：`hello.syl`、`language_tour.syl`、`tensor_demo.syl`。
 - `bench/`：CPU Tensor 性能基线。
 - `tests/`：v0.1 标量 CLI 回归与 v0.2 Tensor CLI 测试。
-- `docs/`：语言手册、v0.2 计划、平台、标准库状态、自举与发布清单。
+- `docs/`：语言手册、v0.2/v0.3 计划、平台、标准库状态、自举与发布清单。
 - `scripts/`：构建与 Windows 发布包脚本。
 
 ## 贡献、安全与许可证

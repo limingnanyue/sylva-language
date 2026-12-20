@@ -120,6 +120,15 @@ let empty: Tensor[f32, (2, 0)] = [[], []]
 print(empty)
 let empty_row: Tensor[f32, (1, 0)] = [[]]
 print(empty + empty_row)
+let scale: f64 = 2.5
+let inferred = reshape(full(2, 3, scale), 3, 2)
+print(inferred)
+let negated = reshape(full(2, 2, -scale), 4)
+print(negated)
+let scaled: Tensor[f64, (2, 2)] = ones(2, 2) * 2.0
+print(scaled)
+let shifted: Tensor[f64, (2, 2)] = 1.5 + zeros(2, 2)
+print(shifted)
 "#;
     let output = run_program(&project, program);
     assert!(output.contains("tensor<f32, (2, 3)>\n[[1, 2, 3],\n [4, 5, 6]]"));
@@ -129,6 +138,61 @@ print(empty + empty_row)
     assert!(output.contains("tensor<f32, (3, 2)>\n[[1, 2],\n [3, 4],\n [5, 6]]"));
     assert!(output.contains("tensor<f32, (2, 2, 2)>"));
     assert_eq!(output.matches("tensor<f32, (2, 0)>\n[[],\n []]").count(), 2);
+    assert!(output.contains("tensor<f64, (3, 2)>\n[[2.5, 2.5],\n [2.5, 2.5],\n [2.5, 2.5]]"));
+    assert!(output.contains("tensor<f64, (4)>\n[-2.5, -2.5, -2.5, -2.5]"));
+    assert!(output.contains("tensor<f64, (2, 2)>\n[[2, 2],\n [2, 2]]"));
+    assert!(output.contains("tensor<f64, (2, 2)>\n[[1.5, 1.5],\n [1.5, 1.5]]"));
+}
+
+#[test]
+fn tensor_vector_dot_product_returns_dtype_scalars_and_checks_shapes() {
+    let project = TempProject::new();
+    let program = r#"
+def dot_symbolic(a: Tensor[f32, (N)], b: Tensor[f32, (N)]) -> f32:
+    return a @ b
+
+let a: Tensor[f32, (3)] = [1, 2, 3]
+let b: Tensor[f32, (3)] = [4, 5, 6]
+let product: f32 = a @ b
+print(f"dot32={product}")
+let x64: Tensor[f64, (3)] = [1.5, 2.0, -1.0]
+let y64: Tensor[f64, (3)] = [4.0, -2.0, 3.0]
+let product64: f64 = x64 @ y64
+print(f"dot64={product64}")
+print(f"dot_symbolic={dot_symbolic([3, 4], [5, 6])}")
+let n: i64 = 3
+let dynamic_a: Tensor[f32, (*)] = full(n, 2.0)
+let dynamic_b: Tensor[f32, (*)] = full(n, 3.0)
+print(f"dot_dynamic={dynamic_a @ dynamic_b}")
+let empty: Tensor[f32, (0)] = []
+print(f"dot_empty={empty @ empty}")
+"#;
+    let output = run_program(&project, program);
+    assert!(output.contains("dot32=32"), "{output}");
+    assert!(output.contains("dot64=-1"), "{output}");
+    assert!(output.contains("dot_symbolic=39"), "{output}");
+    assert!(output.contains("dot_dynamic=18"), "{output}");
+    assert!(output.contains("dot_empty=0"), "{output}");
+
+    assert_runtime_tensor_error(
+        &project,
+        "let n: i64 = 2\nlet m: i64 = 3\nlet a: Tensor[f32, (*)] = zeros(n)\nlet b: Tensor[f32, (*)] = zeros(m)\nprint(a @ b)\n",
+        "向量点积内维不匹配",
+    );
+    assert_runtime_tensor_error(
+        &project,
+        "let a: Tensor[f32, *] = [1, 2]\nlet b: Tensor[f32, *] = [3, 4]\nprint(a @ b)\n",
+        "一维点积需要两侧静态秩为 1",
+    );
+    let static_mismatch = project.source(
+        "let a: Tensor[f32, (2)] = [1, 2]\nlet b: Tensor[f32, (3)] = [1, 2, 3]\nlet c = a @ b\n",
+    );
+    let check = sylva(&[
+        "check",
+        static_mismatch.to_str().expect("temporary path is UTF-8"),
+    ]);
+    assert!(!check.status.success());
+    assert!(stderr(&check).contains("内维不匹配"), "{}", stderr(&check));
 }
 
 #[test]
@@ -205,6 +269,16 @@ let matrix64: Tensor[f64, (2, 2)] = [[1, 2], [3, 4]]
 let vector64: Tensor[f64, (2)] = [10, 20]
 print(vector64 @ matrix64)
 print(matrix64 @ vector64)
+let empty_left: Tensor[f32, (2, 0)] = zeros(2, 0)
+let empty_middle: Tensor[f32, (0, 3)] = zeros(0, 3)
+print(empty_left @ empty_middle)
+let zero_rows: Tensor[f32, (0, 3)] = zeros(0, 3)
+let matrix_right: Tensor[f32, (3, 2)] = ones(3, 2)
+print(zero_rows @ matrix_right)
+let zero_cols: Tensor[f32, (2, 0)] = zeros(2, 0)
+print(matrix_right @ zero_cols)
+print(softmax([1000.0, 1000.0]))
+print(softmax([-1000.0, -1000.0]))
 "#;
     let output = run_program(&project, program);
     assert!(output.contains("tensor<f32, (2, 2)>\n[[4, 5],\n [10, 11]]"));
@@ -218,6 +292,10 @@ print(matrix64 @ vector64)
     assert!(output.contains("tensor<f64, (2)>\n[50, 110]"));
     assert!(output.contains("tensor<f32, (4)>\n[NaN, 0, 2, inf]"));
     assert!(output.contains("tensor<f64, (4)>\n[NaN, 0, 3, inf]"));
+    assert!(output.contains("tensor<f32, (2, 3)>\n[[0, 0, 0],\n [0, 0, 0]]"));
+    assert!(output.contains("tensor<f32, (0, 2)>\n[]"));
+    assert!(output.contains("tensor<f32, (3, 0)>\n[[],\n [],\n []]"));
+    assert!(output.contains("tensor<f32, (2)>\n[0.5, 0.5]"));
 }
 
 #[test]
@@ -237,6 +315,206 @@ print(matmul_relu([[2, -1, 1]], [[1, 2], [0, 1], [1, 0]], [[0, 0]]))
     let output = run_program(&project, program);
     assert!(output.contains("tensor<f32, (2, 2)>\n[[5, 1],\n [0, 0]]"));
     assert!(output.contains("tensor<f32, (1, 2)>\n[[3, 3]]"));
+}
+
+#[test]
+fn tensor_dtype_conversions_support_scalars_tensors_and_c_backend() {
+    let project = TempProject::new();
+    let program = r#"
+let i: i64 = 7
+let wide: f64 = to_f64(i)
+let narrow: f32 = to_f32(wide)
+print(f"scalar={wide}:{narrow}")
+let base: Tensor[f32, (2, 2)] = [[1, -2], [3, -4]]
+let widened: Tensor[f64, (2, 2)] = to_f64(base)
+let narrowed: Tensor[f32, (2, 2)] = to_f32(widened)
+print(narrowed)
+let same: Tensor[f32, (2, 2)] = to_f32(base)
+let copy = same
+same += 10.0
+print(copy)
+let n: i64 = 3
+let dynamic: Tensor[f32, (*)] = ones(n)
+let dynamic64: Tensor[f64, (*)] = to_f64(dynamic)
+print(dynamic64)
+let automatic = to_f64([1, 2]) + [3.0, 4.0]
+print(automatic)
+let product: f64 = to_f64([1, 2, 3]) @ [4.0, 5.0, 6.0]
+print(f"dot={product}")
+let automatic_dot = to_f64([1, 2, 3]) @ [4.0, 5.0, 6.0]
+print(f"auto_dot={automatic_dot}")
+let reverse_dot = [1.0, 2.0] @ to_f64([3.0, 4.0])
+print(f"reverse_dot={reverse_dot}")
+"#;
+    let output = run_program(&project, program);
+    assert!(output.contains("scalar=7:7"), "{output}");
+    assert!(
+        output.contains("tensor<f32, (2, 2)>\n[[1, -2],\n [3, -4]]"),
+        "{output}"
+    );
+    assert!(output.contains("tensor<f64, (3)>\n[1, 1, 1]"), "{output}");
+    assert!(output.contains("tensor<f64, (2)>\n[4, 6]"), "{output}");
+    assert!(output.contains("dot=32"), "{output}");
+    assert!(output.contains("auto_dot=32"), "{output}");
+    assert!(output.contains("reverse_dot=11"), "{output}");
+
+    let source = project.source("let value: f64 = to_f64(7)\nprint(to_f32(value))\n");
+    let c_path = project.0.join("conversion.c");
+    let output = sylva(&[
+        "build",
+        source.to_str().expect("temporary path is UTF-8"),
+        "--emit-c",
+        "-o",
+        c_path.to_str().expect("temporary path is UTF-8"),
+    ]);
+    assert_success(&output);
+    let generated = fs::read_to_string(&c_path).expect("C export should be UTF-8");
+    assert!(generated.contains("(double)"), "{generated}");
+    assert!(generated.contains("(float)"), "{generated}");
+
+    let bad_type = project.source("let x = to_f32(\"not a number\")\n");
+    let output = sylva(&["check", bad_type.to_str().expect("temporary path is UTF-8")]);
+    assert!(!output.status.success());
+    assert!(
+        stderr(&output).contains("需要数值标量或 Tensor"),
+        "{}",
+        stderr(&output)
+    );
+
+    let bad_arity = project.source("let x = to_f64(1, 2)\n");
+    let output = sylva(&[
+        "check",
+        bad_arity.to_str().expect("temporary path is UTF-8"),
+    ]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("恰好 1 个"), "{}", stderr(&output));
+}
+
+#[test]
+fn tensor_math_builtins_cover_f32_f64_and_ieee_edges() {
+    let project = TempProject::new();
+    let program = r#"
+let roots: Tensor[f64, (4)] = [0.25, 1.0, 2.25, 4.0]
+print(sqrt(roots))
+let v: Tensor[f64, (4)] = [0.25, 0.5, 1.0, 3.0]
+let x: Tensor[f64, (4)] = [-2.0, -0.5, 0.5, 2.0]
+let sig_err = mean(abs(sigmoid(x) + sigmoid(-x) - 1.0))
+let tanh_err = mean(abs(tanh(x) + tanh(-x)))
+let inv_err = mean(abs(log(exp(v)) - v))
+let exp_log_err = mean(abs(exp(log(v)) - v))
+if sig_err < 1e-12 and tanh_err < 1e-12 and inv_err < 1e-12 and exp_log_err < 1e-12:
+    print("math f64 ok")
+else:
+    print("math f64 bad")
+print(abs([-0.0, -3.0, 2.0]))
+print(sqrt([0.0 / 0.0, -1.0, 0.0, 4.0, 1.0 / 0.0]))
+print(exp([0.0, -1.0, 1.0 / 0.0]))
+print(log([0.0, -1.0, 1.0, 2.7182817]))
+print(sigmoid([-1.0 / 0.0, 0.0, 1.0 / 0.0]))
+print(tanh([-1.0 / 0.0, 0.0, 1.0 / 0.0]))
+"#;
+    let output = run_program(&project, program);
+    assert!(
+        output.contains("tensor<f64, (4)>\n[0.5, 1, 1.5, 2]"),
+        "{output}"
+    );
+    assert!(output.contains("math f64 ok"), "{output}");
+    assert!(output.contains("tensor<f32, (3)>\n[0, 3, 2]"), "{output}");
+    assert!(
+        output.contains("tensor<f32, (5)>\n[NaN, NaN, 0, 2, inf]"),
+        "{output}"
+    );
+    assert!(
+        output.contains("tensor<f32, (3)>\n[1, 0.36787945, inf]"),
+        "{output}"
+    );
+    assert!(
+        output.contains("tensor<f32, (4)>\n[-inf, NaN, 0, 0.99999994]"),
+        "{output}"
+    );
+    assert!(output.contains("tensor<f32, (3)>\n[0, 0.5, 1]"), "{output}");
+    assert!(output.contains("tensor<f32, (3)>\n[-1, 0, 1]"), "{output}");
+}
+
+#[test]
+fn tensor_randn_supports_entropy_and_reproducible_seeding() {
+    let project = TempProject::new();
+    let program = r#"
+let a: Tensor[f32, (64, 64)] = randn(64, 64)
+let b: Tensor[f32, (64, 64)] = randn(64, 64)
+let c: Tensor[f64, (2, 3)] = randn(2, 3)
+let scaled: Tensor[f64, (2, 2)] = randn(2, 2) * 0.5
+let n: i64 = 8
+let d = randn(n)
+let empty: Tensor[f32, (0, 2)] = randn(0, 2)
+let mean_a = mean(a)
+let var_a = mean(a * a) - mean_a * mean_a
+let delta = mean((a - b) * (a - b))
+if mean_a > -0.25 and mean_a < 0.25 and var_a > 0.75 and var_a < 1.25 and delta > 0.5:
+    print("randn stats ok")
+else:
+    print("randn stats bad")
+print(c)
+print(scaled)
+print(d)
+print(empty)
+"#;
+    let output = run_program(&project, program);
+    assert!(output.contains("randn stats ok"), "{output}");
+    assert!(output.contains("tensor<f64, (2, 3)>"), "{output}");
+    assert!(output.contains("tensor<f64, (2, 2)>"), "{output}");
+    assert!(output.contains("tensor<f32, (8)>"), "{output}");
+    assert!(output.contains("tensor<f32, (0, 2)>\n[]"), "{output}");
+
+    let variation = "let r: Tensor[f32, (8)] = randn(8)\nprint(r)\n";
+    let first = run_program(&project, variation);
+    let second = run_program(&project, variation);
+    assert_ne!(first, second, "randn should be freshly seeded per process");
+
+    let seeded = r#"
+set_seed(12345)
+let a: Tensor[f64, (6)] = randn(6)
+set_seed(12345)
+let b: Tensor[f64, (6)] = randn(6)
+let same = sum(abs(a - b)) == 0.0
+print(f"same_seed={same}")
+set_seed(-7)
+let c: Tensor[f64, (6)] = randn(6)
+let different = sum(abs(a - c)) > 0.0
+print(f"different_seed={different}")
+set_seed(99)
+let x: Tensor[f32, (3)] = randn(3)
+let y: Tensor[f32, (3)] = randn(3)
+set_seed(99)
+let z: Tensor[f32, (6)] = randn(6)
+let stream_error = sum(z) - (sum(x) + sum(y))
+print(f"stream_ok={stream_error > -1e-5 and stream_error < 1e-5}")
+"#;
+    let seeded_output = run_program(&project, seeded);
+    assert!(seeded_output.contains("same_seed=true"), "{seeded_output}");
+    assert!(
+        seeded_output.contains("different_seed=true"),
+        "{seeded_output}"
+    );
+    assert!(seeded_output.contains("stream_ok=true"), "{seeded_output}");
+
+    let invalid_seed = project.source("let x = set_seed(1.5)\n");
+    let check = sylva(&[
+        "check",
+        invalid_seed.to_str().expect("temporary path is UTF-8"),
+    ]);
+    assert!(!check.status.success());
+    assert!(
+        stderr(&check).contains("需要整数种子"),
+        "{}",
+        stderr(&check)
+    );
+
+    assert_runtime_tensor_error(
+        &project,
+        "let n: i64 = -3\nlet r = randn(n)\nprint(r)\n",
+        "维度不能为负数",
+    );
 }
 
 #[test]
@@ -448,6 +726,7 @@ fn tensor_static_shape_and_literal_diagnostics() {
             "不能赋回类型",
         ),
         ("let a = zeros(2, -1)\n", "维度不能为负数"),
+        ("let a = randn(2, -1)\n", "维度不能为负数"),
         ("def zeros(x: i64) -> i64:\n    return x\n", "内置函数"),
     ];
     let project = TempProject::new();
@@ -567,4 +846,23 @@ fn tensor_demo_example_runs_and_reports_shapes() {
     assert!(output_text.contains("tensor<f32, (2, 4)>"), "{output_text}");
     assert!(output_text.contains("tensor<f32, (2, 2)>"), "{output_text}");
     assert!(output_text.contains("batch_sum="), "{output_text}");
+
+    let math_demo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("examples")
+        .join("tensor_math.syl");
+    let output = sylva(&[
+        "run",
+        math_demo.to_str().expect("workspace path is UTF-8"),
+        "-o",
+        project
+            .0
+            .join("tensor-math.exe")
+            .to_str()
+            .expect("temporary path is UTF-8"),
+    ]);
+    assert_success(&output);
+    let output_text = stdout(&output);
+    assert!(output_text.contains("tensor<f64, (4)>"), "{output_text}");
+    assert!(output_text.contains("tensor<f32, (2, 3)>"), "{output_text}");
+    assert!(output_text.contains("mean="), "{output_text}");
 }

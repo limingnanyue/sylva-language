@@ -101,7 +101,9 @@ fn expr_contains_tensor(expression: &Expr) -> bool {
             expr_contains_tensor(left) || expr_contains_tensor(right)
         }
         ExprKind::TensorLiteral(items) => items.iter().any(expr_contains_tensor),
-        ExprKind::Call { args, .. } => args.iter().any(expr_contains_tensor),
+        ExprKind::Call { name, args } => {
+            name == "set_seed" || args.iter().any(expr_contains_tensor)
+        }
         ExprKind::FString(parts) => parts.iter().any(|part| match part {
             FStringPart::Text(_) => false,
             FStringPart::Value(value) => expr_contains_tensor(value),
@@ -1055,7 +1057,45 @@ impl Checker {
         expected: Option<&Type>,
     ) -> Result<Type, String> {
         match name {
-            "zeros" | "ones" => {
+            "set_seed" => {
+                if args.len() != 1 {
+                    return Err(error(span, "`set_seed` 需要恰好 1 个整数种子"));
+                }
+                let arg_type = self.check_expr(&mut args[0], None, false)?;
+                if !arg_type.is_integer() {
+                    return Err(error(
+                        args[0].span,
+                        format!("`set_seed` 需要整数种子，收到 {arg_type}"),
+                    ));
+                }
+                Ok(Type::Void)
+            }
+            "to_f32" | "to_f64" => {
+                if args.len() != 1 {
+                    return Err(error(
+                        span,
+                        format!("`{name}` 需要恰好 1 个数值或 Tensor 参数"),
+                    ));
+                }
+                let target_dtype = if name == "to_f32" {
+                    TensorDtype::F32
+                } else {
+                    TensorDtype::F64
+                };
+                let arg_type = self.check_expr(&mut args[0], None, false)?;
+                match arg_type {
+                    Type::Tensor { shape, .. } => Ok(Type::Tensor {
+                        dtype: target_dtype,
+                        shape,
+                    }),
+                    ty if ty.is_numeric() => Ok(scalar_type_for_dtype(&target_dtype)),
+                    other => Err(error(
+                        args[0].span,
+                        format!("`{name}` 需要数值标量或 Tensor，收到 {other}"),
+                    )),
+                }
+            }
+            "zeros" | "ones" | "randn" => {
                 if args.is_empty() {
                     return Err(error(span, format!("`{name}` 至少需要 1 个维度参数")));
                 }
@@ -1095,13 +1135,9 @@ impl Checker {
                         "`reshape` 需要 1 个 Tensor 和至少 1 个目标维度参数",
                     ));
                 }
-                let expected_dtype = expected_tensor_dtype(expected).unwrap_or(TensorDtype::F32);
-                let source_hint = Type::Tensor {
-                    dtype: expected_dtype,
-                    shape: TensorShape::DynamicAny,
-                };
+                let source_hint = tensor_dtype_hint(expected);
                 let (source_expr, dim_args) = args.split_first_mut().unwrap();
-                let source_type = self.check_expr(source_expr, Some(&source_hint), false)?;
+                let source_type = self.check_expr(source_expr, source_hint.as_ref(), false)?;
                 let Type::Tensor {
                     dtype,
                     shape: source_shape,
@@ -1144,7 +1180,7 @@ impl Checker {
                 };
                 Ok(scalar_type_for_dtype(&dtype))
             }
-            "relu" | "silu" | "softmax" => {
+            "relu" | "silu" | "softmax" | "abs" | "sqrt" | "exp" | "log" | "sigmoid" | "tanh" => {
                 if args.len() != 1 {
                     return Err(error(span, format!("`{name}` 需要恰好 1 个 Tensor 参数")));
                 }
@@ -1170,14 +1206,18 @@ impl Checker {
     }
 
     fn infer_fill_tensor_dtype(&self, fill: &Expr) -> TensorDtype {
-        if let ExprKind::Name(name) = &fill.kind {
-            if let Some(binding) = self.lookup(name) {
-                match binding.ty {
-                    Type::F64 => return TensorDtype::F64,
-                    Type::F32 => return TensorDtype::F32,
-                    _ => {}
+        match &fill.kind {
+            ExprKind::Name(name) => {
+                if let Some(binding) = self.lookup(name) {
+                    match binding.ty {
+                        Type::F64 => return TensorDtype::F64,
+                        Type::F32 => return TensorDtype::F32,
+                        _ => {}
+                    }
                 }
             }
+            ExprKind::Unary { value, .. } => return self.infer_fill_tensor_dtype(value),
+            _ => {}
         }
         TensorDtype::F32
     }
@@ -1252,9 +1292,32 @@ impl Checker {
             return Ok(Type::Bool);
         }
         if op == "@" {
-            let hint = tensor_dtype_hint(expected);
-            let left_type = self.check_expr(left, hint.as_ref(), false)?;
-            let right_type = self.check_expr(right, hint.as_ref(), false)?;
+            let hint = tensor_matmul_dtype_hint(expected);
+            let left_inferable = is_dtype_inferable_tensor_expr(left);
+            let right_inferable = is_dtype_inferable_tensor_expr(right);
+            let (left_type, right_type) = if left_inferable && !right_inferable {
+                let right_type = self.check_expr(right, hint.as_ref(), false)?;
+                let inferred = if right_type.is_tensor() {
+                    tensor_dtype_hint(Some(&right_type))
+                } else {
+                    hint.clone()
+                };
+                let left_type = self.check_expr(left, inferred.as_ref(), false)?;
+                (left_type, right_type)
+            } else if !left_inferable && right_inferable {
+                let left_type = self.check_expr(left, hint.as_ref(), false)?;
+                let inferred = if left_type.is_tensor() {
+                    tensor_dtype_hint(Some(&left_type))
+                } else {
+                    hint.clone()
+                };
+                let right_type = self.check_expr(right, inferred.as_ref(), false)?;
+                (left_type, right_type)
+            } else {
+                let left_type = self.check_expr(left, hint.as_ref(), false)?;
+                let right_type = self.check_expr(right, hint.as_ref(), false)?;
+                (left_type, right_type)
+            };
             return self.finish_tensor_matmul(&left_type, &right_type, span);
         }
         let left_literal = is_numeric_literal(left);
@@ -1276,19 +1339,19 @@ impl Checker {
             let right_type = self.check_expr(right, Some(&chosen), false)?;
             (left_type, right_type)
         } else if left_literal {
-            let right_type = self.check_expr(right, None, false)?;
+            let right_type = self.check_expr(right, expected, false)?;
             let left_type = if right_type.is_numeric() {
                 self.check_expr(left, Some(&right_type), false)?
             } else {
-                self.check_expr(left, None, false)?
+                self.check_expr(left, expected, false)?
             };
             (left_type, right_type)
         } else if right_literal {
-            let left_type = self.check_expr(left, None, false)?;
+            let left_type = self.check_expr(left, expected, false)?;
             let right_type = if left_type.is_numeric() {
                 self.check_expr(right, Some(&left_type), false)?
             } else {
-                self.check_expr(right, None, false)?
+                self.check_expr(right, expected, false)?
             };
             (left_type, right_type)
         } else if left_inferable_tensor && !right_inferable_tensor {
@@ -1486,11 +1549,14 @@ impl Checker {
                         ),
                     ));
                 }
-                let result_shape = shape::matmul_shape(left_shape, right_shape)
+                let result = shape::matmul_shape(left_shape, right_shape)
                     .map_err(|err| error(span, err.to_string()))?;
-                Ok(Type::Tensor {
-                    dtype: left_dtype.clone(),
-                    shape: result_shape,
+                Ok(match result {
+                    shape::MatmulShape::Scalar => scalar_type_for_dtype(left_dtype),
+                    shape::MatmulShape::Tensor(result_shape) => Type::Tensor {
+                        dtype: left_dtype.clone(),
+                        shape: result_shape,
+                    },
                 })
             }
             _ => Err(error(
@@ -1606,7 +1672,25 @@ impl Checker {
 pub fn is_tensor_builtin(name: &str) -> bool {
     matches!(
         name,
-        "zeros" | "ones" | "full" | "reshape" | "sum" | "mean" | "relu" | "silu" | "softmax"
+        "zeros"
+            | "ones"
+            | "randn"
+            | "full"
+            | "reshape"
+            | "sum"
+            | "mean"
+            | "relu"
+            | "silu"
+            | "softmax"
+            | "abs"
+            | "sqrt"
+            | "exp"
+            | "log"
+            | "sigmoid"
+            | "tanh"
+            | "to_f32"
+            | "to_f64"
+            | "set_seed"
     )
 }
 
@@ -1620,7 +1704,20 @@ fn is_dtype_inferable_tensor_expr(expression: &Expr) -> bool {
         ExprKind::Unary { value, .. } => is_dtype_inferable_tensor_expr(value),
         ExprKind::Call { name, .. } => matches!(
             name.as_str(),
-            "zeros" | "ones" | "full" | "reshape" | "relu" | "silu" | "softmax"
+            "zeros"
+                | "ones"
+                | "randn"
+                | "full"
+                | "reshape"
+                | "relu"
+                | "silu"
+                | "softmax"
+                | "abs"
+                | "sqrt"
+                | "exp"
+                | "log"
+                | "sigmoid"
+                | "tanh"
         ),
         _ => false,
     }
@@ -1635,6 +1732,19 @@ fn expected_tensor_dtype(expected: Option<&Type>) -> Option<TensorDtype> {
 
 fn tensor_dtype_hint(expected: Option<&Type>) -> Option<Type> {
     expected_tensor_dtype(expected).map(|dtype| Type::Tensor {
+        dtype,
+        shape: TensorShape::DynamicAny,
+    })
+}
+
+fn tensor_matmul_dtype_hint(expected: Option<&Type>) -> Option<Type> {
+    let dtype = match expected {
+        Some(Type::Tensor { dtype, .. }) => dtype.clone(),
+        Some(Type::F32) => TensorDtype::F32,
+        Some(Type::F64) => TensorDtype::F64,
+        _ => return None,
+    };
+    Some(Type::Tensor {
         dtype,
         shape: TensorShape::DynamicAny,
     })

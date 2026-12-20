@@ -1,6 +1,13 @@
 # Release 发布清单
 
-本仓库的发布包发布在 GitHub Releases，不把二进制、PDB 或 `dist/` 提交到源码仓库。`v0.2.0` 是当前稳定 Tensor CPU 正式版，发布为正式 GitHub Release（`prerelease=false`），并标记为 Latest；上一稳定基线为 `v0.1.1`。
+本仓库的发布包发布在 GitHub Releases，不把二进制、PDB 或 `dist/` 提交到源码仓库。`v0.2.0` 是当前稳定 Tensor CPU 正式版，发布为正式 GitHub Release（`prerelease=false`），并标记为 Latest；上一稳定基线为 `v0.1.1`。仓库源码当前已完成 `v0.2.1` 完整版功能范围，尚未发布；下列 `v0.2.0` 产物清单作为上一版发布记录，发布 `v0.2.1` 时按相同项目替换版本号、测试计数与校验值。
+
+## v0.2.1 发布候选
+
+- 版本：`0.2.1`；源码已完成 40 项自动化测试（6 项单元/代码生成、16 项编译器/CLI、18 项 Tensor CLI）。
+- Windows 候选包：`sylva-0.2.1-windows-x64.zip`，由 `scripts/package-windows.ps1` 生成；脚本 UTF-8 BOM 已保留并通过 Windows PowerShell 5.1 解析验证。
+- 候选包在纯系统 `PATH` 下完成 `sylva --version`、标量示例、MLP Tensor Demo、Tensor 数学示例的 `check/run` 与 `.exe`/`.pdb` 验证。
+- `v0.3` 开发计划已冻结于 `docs/v0.3-plan.md`；正式发布 `v0.2.1` 后从该提交创建 `codex/v0.3-dev` 分支。
 
 ## v0.2.0 正式版发布物
 

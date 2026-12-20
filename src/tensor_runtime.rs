@@ -2,6 +2,7 @@ pub const TENSOR_RUNTIME: &str = r####"
 use alloc::rc::Rc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 #[derive(Clone)]
 enum SvTensorData {
@@ -115,6 +116,226 @@ fn sv_tensor_full_f64(shape: Vec<usize>, value: f64) -> SvTensor {
     }
 }
 
+static SV_RNG_STATE: AtomicU64 = AtomicU64::new(0);
+static SV_RNG_SPARE_BITS: AtomicU64 = AtomicU64::new(0);
+static SV_RNG_HAS_SPARE: AtomicBool = AtomicBool::new(false);
+
+fn sv_rng_mix(mut value: u64) -> u64 {
+    value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    value ^ (value >> 31)
+}
+
+fn sv_set_seed(seed: u64) {
+    let mixed = sv_rng_mix(seed);
+    let state = if mixed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        mixed
+    };
+    SV_RNG_STATE.store(state, Ordering::Relaxed);
+    SV_RNG_SPARE_BITS.store(0, Ordering::Relaxed);
+    SV_RNG_HAS_SPARE.store(false, Ordering::Relaxed);
+}
+
+fn sv_rng_ensure_seeded() {
+    if SV_RNG_STATE.load(Ordering::Relaxed) != 0 {
+        return;
+    }
+    let mixed = sv_rng_mix(sv_entropy_seed());
+    let seed = if mixed == 0 {
+        0x9e37_79b9_7f4a_7c15
+    } else {
+        mixed
+    };
+    let _ = SV_RNG_STATE.compare_exchange(0, seed, Ordering::Relaxed, Ordering::Relaxed);
+}
+
+fn sv_rng_next_u64() -> u64 {
+    sv_rng_ensure_seeded();
+    let mut current = SV_RNG_STATE.load(Ordering::Relaxed);
+    loop {
+        let mut next = current;
+        next ^= next >> 12;
+        next ^= next << 25;
+        next ^= next >> 27;
+        if next == 0 {
+            next = 0x9e37_79b9_7f4a_7c15;
+        }
+        match SV_RNG_STATE.compare_exchange(
+            current,
+            next,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return next.wrapping_mul(0x2545_f491_4f6c_dd1d),
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn sv_rng_uniform_f64() -> f64 {
+    const SCALE: f64 = 1.0 / 9_007_199_254_740_992.0;
+    (sv_rng_next_u64() >> 11) as f64 * SCALE
+}
+
+fn sv_sqrt_f64(value: f64) -> f64 {
+    if value.is_nan() || value < 0.0 {
+        return f64::NAN;
+    }
+    if value == 0.0 || value == f64::INFINITY {
+        return value;
+    }
+    let mut scaled = value;
+    let mut correction = 1.0;
+    if scaled < f64::MIN_POSITIVE {
+        scaled *= 18_014_398_509_481_984.0;
+        correction = 1.0 / 134_217_728.0;
+    }
+    let mut estimate = f64::from_bits((scaled.to_bits() >> 1) + 0x1ff8_0000_0000_0000);
+    for _ in 0..5 {
+        estimate = 0.5 * (estimate + scaled / estimate);
+    }
+    estimate * correction
+}
+
+fn sv_ln_f64(value: f64) -> f64 {
+    if value.is_nan() || value < 0.0 {
+        return f64::NAN;
+    }
+    if value == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if value == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    let mut scaled = value;
+    let mut exponent = 0i32;
+    if scaled < f64::MIN_POSITIVE {
+        scaled *= 18_014_398_509_481_984.0;
+        exponent -= 54;
+    }
+    let bits = scaled.to_bits();
+    exponent += ((bits >> 52) & 0x7ff) as i32 - 1023;
+    let mut mantissa =
+        f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | 0x3ff0_0000_0000_0000);
+    if mantissa > 1.414_213_562_373_095_1 {
+        mantissa *= 0.5;
+        exponent += 1;
+    }
+    let z = (mantissa - 1.0) / (mantissa + 1.0);
+    let z2 = z * z;
+    let mut power = z;
+    let mut series = z;
+    let mut denominator = 3u32;
+    for _ in 0..12 {
+        power *= z2;
+        series += power / denominator as f64;
+        denominator += 2;
+    }
+    2.0 * series + exponent as f64 * 0.693_147_180_559_945_3
+}
+
+fn sv_expm1_f64(value: f64) -> f64 {
+    if value.is_nan() {
+        return value;
+    }
+    if value == f64::INFINITY {
+        return value;
+    }
+    if value == f64::NEG_INFINITY {
+        return -1.0;
+    }
+    if value == 0.0 {
+        return value;
+    }
+    if value > -0.5 && value < 0.5 {
+        let mut term = value;
+        let mut series = value;
+        let mut divisor = 2u32;
+        for _ in 0..20 {
+            term *= value / divisor as f64;
+            series += term;
+            divisor += 1;
+        }
+        return series;
+    }
+    sv_exp_f64(value) - 1.0
+}
+
+fn sv_sigmoid_f64(value: f64) -> f64 {
+    if value.is_nan() {
+        return value;
+    }
+    1.0 / (1.0 + sv_exp_f64(-value))
+}
+
+fn sv_tanh_f64(value: f64) -> f64 {
+    if value.is_nan() {
+        return value;
+    }
+    if value == f64::INFINITY {
+        return 1.0;
+    }
+    if value == f64::NEG_INFINITY {
+        return -1.0;
+    }
+    let magnitude = if value < 0.0 { -value } else { value };
+    if magnitude < 0.25 {
+        let expm1 = sv_expm1_f64(2.0 * value);
+        return expm1 / (expm1 + 2.0);
+    }
+    let exp = sv_exp_f64(-2.0 * magnitude);
+    let result = (1.0 - exp) / (1.0 + exp);
+    if value < 0.0 {
+        -result
+    } else {
+        result
+    }
+}
+
+fn sv_rng_normal_f64() -> f64 {
+    if SV_RNG_HAS_SPARE.swap(false, Ordering::Relaxed) {
+        return f64::from_bits(SV_RNG_SPARE_BITS.load(Ordering::Relaxed));
+    }
+    loop {
+        let left = sv_rng_uniform_f64() * 2.0 - 1.0;
+        let right = sv_rng_uniform_f64() * 2.0 - 1.0;
+        let radius = left * left + right * right;
+        if radius > 0.0 && radius < 1.0 {
+            let scale = sv_sqrt_f64(-2.0 * sv_ln_f64(radius) / radius);
+            SV_RNG_SPARE_BITS.store((right * scale).to_bits(), Ordering::Relaxed);
+            SV_RNG_HAS_SPARE.store(true, Ordering::Relaxed);
+            return left * scale;
+        }
+    }
+}
+
+fn sv_tensor_randn_f32(shape: Vec<usize>) -> SvTensor {
+    let count = sv_tensor_numel(&shape, "randn");
+    let mut output = Vec::with_capacity(count);
+    for _ in 0..count {
+        output.push(sv_rng_normal_f64() as f32);
+    }
+    SvTensor {
+        shape: Rc::new(shape),
+        data: SvTensorData::F32(Rc::new(output)),
+    }
+}
+
+fn sv_tensor_randn_f64(shape: Vec<usize>) -> SvTensor {
+    let count = sv_tensor_numel(&shape, "randn");
+    let mut output = Vec::with_capacity(count);
+    for _ in 0..count {
+        output.push(sv_rng_normal_f64());
+    }
+    SvTensor {
+        shape: Rc::new(shape),
+        data: SvTensorData::F64(Rc::new(output)),
+    }
+}
+
 fn sv_tensor_reshape(tensor: &SvTensor, shape: Vec<usize>) -> SvTensor {
     let old_count = sv_tensor_numel(tensor.shape.as_slice(), "reshape");
     let new_count = sv_tensor_numel(&shape, "reshape");
@@ -129,6 +350,36 @@ fn sv_tensor_reshape(tensor: &SvTensor, shape: Vec<usize>) -> SvTensor {
         SvTensorData::F64(values) => SvTensorData::F64(Rc::clone(values)),
     };
     SvTensor { shape: Rc::new(shape), data }
+}
+
+fn sv_tensor_to_f32(tensor: &SvTensor) -> SvTensor {
+    let data = match &tensor.data {
+        SvTensorData::F32(values) => SvTensorData::F32(Rc::clone(values)),
+        SvTensorData::F64(values) => {
+            let mut output = Vec::with_capacity(values.len());
+            output.extend(values.iter().map(|&value| value as f32));
+            SvTensorData::F32(Rc::new(output))
+        }
+    };
+    SvTensor {
+        shape: Rc::clone(&tensor.shape),
+        data,
+    }
+}
+
+fn sv_tensor_to_f64(tensor: &SvTensor) -> SvTensor {
+    let data = match &tensor.data {
+        SvTensorData::F32(values) => {
+            let mut output = Vec::with_capacity(values.len());
+            output.extend(values.iter().map(|&value| value as f64));
+            SvTensorData::F64(Rc::new(output))
+        }
+        SvTensorData::F64(values) => SvTensorData::F64(Rc::clone(values)),
+    };
+    SvTensor {
+        shape: Rc::clone(&tensor.shape),
+        data,
+    }
 }
 
 fn sv_tensor_expect_shape(tensor: &SvTensor, pattern: &[usize], label: &str) {
@@ -368,6 +619,18 @@ sv_define_tensor_unary_op!(sv_tensor_neg_f32, F32, |value: f32| -value);
 sv_define_tensor_unary_op!(sv_tensor_neg_f64, F64, |value: f64| -value);
 sv_define_tensor_unary_op!(sv_tensor_relu_f32, F32, |value: f32| if value > 0.0 || value.is_nan() { value } else { 0.0 });
 sv_define_tensor_unary_op!(sv_tensor_relu_f64, F64, |value: f64| if value > 0.0 || value.is_nan() { value } else { 0.0 });
+sv_define_tensor_unary_op!(sv_tensor_abs_f32, F32, |value: f32| if value.is_sign_negative() { -value } else { value });
+sv_define_tensor_unary_op!(sv_tensor_abs_f64, F64, |value: f64| if value.is_sign_negative() { -value } else { value });
+sv_define_tensor_unary_op!(sv_tensor_sqrt_f32, F32, |value: f32| sv_sqrt_f64(value as f64) as f32);
+sv_define_tensor_unary_op!(sv_tensor_sqrt_f64, F64, |value: f64| sv_sqrt_f64(value));
+sv_define_tensor_unary_op!(sv_tensor_exp_f32, F32, |value: f32| sv_exp_f64(value as f64) as f32);
+sv_define_tensor_unary_op!(sv_tensor_exp_f64, F64, |value: f64| sv_exp_f64(value));
+sv_define_tensor_unary_op!(sv_tensor_log_f32, F32, |value: f32| sv_ln_f64(value as f64) as f32);
+sv_define_tensor_unary_op!(sv_tensor_log_f64, F64, |value: f64| sv_ln_f64(value));
+sv_define_tensor_unary_op!(sv_tensor_sigmoid_f32, F32, |value: f32| sv_sigmoid_f64(value as f64) as f32);
+sv_define_tensor_unary_op!(sv_tensor_sigmoid_f64, F64, |value: f64| sv_sigmoid_f64(value));
+sv_define_tensor_unary_op!(sv_tensor_tanh_f32, F32, |value: f32| sv_tanh_f64(value as f64) as f32);
+sv_define_tensor_unary_op!(sv_tensor_tanh_f64, F64, |value: f64| sv_tanh_f64(value));
 
 fn sv_tensor_transpose(tensor: &SvTensor) -> SvTensor {
     if tensor.shape.len() != 2 {
@@ -535,13 +798,47 @@ macro_rules! sv_define_tensor_matmul {
                     }
                 }
                 _ => sv_tensor_fail(&format!(
-                    "矩阵乘法 @ 仅支持二维矩阵以及一维向量与二维矩阵相乘，实际形状 {:?} @ {:?}",
+                    "矩阵乘法 @ 仅支持二维矩阵以及一维向量与二维矩阵相乘；一维点积需要两侧静态秩为 1，实际形状 {:?} @ {:?}",
                     left.shape, right.shape
                 )),
             }
         }
     };
 }
+
+
+macro_rules! sv_define_tensor_dot {
+    ($name:ident, $variant:ident, $ty:ty) => {
+        fn $name(left: &SvTensor, right: &SvTensor) -> $ty {
+            let (left_data, right_data) = match (&left.data, &right.data) {
+                (SvTensorData::$variant(left_values), SvTensorData::$variant(right_values)) => {
+                    (left_values, right_values)
+                }
+                _ => sv_tensor_fail("向量点积 @ 两侧 dtype 不一致"),
+            };
+            if left.shape.len() != 1 || right.shape.len() != 1 {
+                sv_tensor_fail(&format!(
+                    "向量点积 @ 需要两侧都是一维 Tensor，实际形状 {:?} @ {:?}",
+                    left.shape, right.shape
+                ));
+            }
+            if left.shape[0] != right.shape[0] {
+                sv_tensor_fail(&format!(
+                    "向量点积内维不匹配：形状 {:?} @ {:?}（{} != {}）",
+                    left.shape, right.shape, left.shape[0], right.shape[0]
+                ));
+            }
+            let mut total: $ty = 0.0;
+            for (&left_value, &right_value) in left_data.iter().zip(right_data.iter()) {
+                total += left_value * right_value;
+            }
+            total
+        }
+    };
+}
+
+sv_define_tensor_dot!(sv_tensor_dot_f32, F32, f32);
+sv_define_tensor_dot!(sv_tensor_dot_f64, F64, f64);
 
 sv_define_tensor_matmul!(sv_tensor_matmul_f32, F32, f32);
 sv_define_tensor_matmul!(sv_tensor_matmul_f64, F64, f64);

@@ -2,7 +2,8 @@
 
 - [`hello.syl`](hello.syl)：最小函数、`for range`、条件与 f-string 示例。
 - [`language_tour.syl`](language_tour.syl)：v0.1 语言导览，展示引用与借用、可变解引用赋值、函数、分支、正负步长、f-string 与 raw string。
-- [`tensor_demo.syl`](tensor_demo.syl)：v0.2 Tensor CPU 测试版 Demo，使用符号形状函数、`@` 矩阵乘、广播、`silu` 与 `softmax` 完成一个小型 MLP 前向计算。
+- [`tensor_demo.syl`](tensor_demo.syl)：v0.2 Tensor CPU Demo，使用符号形状函数、`@` 矩阵乘、广播、`silu` 与 `softmax` 完成一个小型 MLP 前向计算。
+- [`tensor_math.syl`](tensor_math.syl)：展示显式 `f32`/`f64` 转换、`sqrt/abs/sigmoid/tanh/exp/log` 与可复现 `set_seed` + `randn`。
 
 在仓库根目录或 Windows 发布包解压目录中运行：
 

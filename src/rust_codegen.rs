@@ -139,6 +139,9 @@ extern "system" {
     fn HeapAlloc(heap: *mut core::ffi::c_void, flags: u32, bytes: usize) -> *mut u8;
     fn HeapFree(heap: *mut core::ffi::c_void, flags: u32, memory: *mut u8) -> i32;
     fn SetConsoleOutputCP(code_page: u32) -> i32;
+    fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn QueryPerformanceCounter(performance_count: *mut i64) -> i32;
 }
 
 struct WinHeap;
@@ -212,6 +215,17 @@ fn sv_fail(message: &str) -> ! {
     sv_write(0xFFFF_FFF4, message.as_bytes());
     sv_write(0xFFFF_FFF4, b"\n");
     unsafe { ExitProcess(1) }
+}
+
+fn sv_entropy_seed() -> u64 {
+    let mut performance_count = 0i64;
+    let stack_marker = 0u8;
+    let _ = unsafe { QueryPerformanceCounter(&mut performance_count) };
+    let mut seed = performance_count as u64;
+    seed ^= (unsafe { GetCurrentProcessId() } as u64).rotate_left(32);
+    seed ^= (unsafe { GetCurrentThreadId() } as u64).rotate_left(17);
+    seed ^= (&stack_marker as *const u8 as usize as u64).rotate_left(7);
+    seed
 }
 
 struct SvRange {
@@ -288,6 +302,16 @@ fn sv_println(text: &str) {
 fn sv_fail(message: &str) -> ! {
     eprintln!("{message}");
     std::process::exit(1)
+}
+
+fn sv_entropy_seed() -> u64 {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    let stack_marker = 0u8;
+    now ^ (std::process::id() as u64).rotate_left(32)
+        ^ (&stack_marker as *const u8 as usize as u64).rotate_left(17)
 }
 
 struct SvRange {
@@ -798,7 +822,19 @@ impl Emitter<'_> {
                 if op == "@" {
                     let left_operand = self.tensor_operand_ref(left)?;
                     let right_operand = self.tensor_operand_ref(right)?;
-                    return Ok(format!("sv_tensor_matmul({left_operand}, {right_operand})"));
+                    let aggregate = match expression.ty.as_ref() {
+                        Some(Type::Tensor { .. }) => "matmul",
+                        Some(Type::F32) => "dot_f32",
+                        Some(Type::F64) => "dot_f64",
+                        other => {
+                            return Err(format!(
+                                "内部错误：Tensor 矩阵乘法结果类型为 {other:?}，不是 Tensor、f32 或 f64"
+                            ))
+                        }
+                    };
+                    return Ok(format!(
+                        "sv_tensor_{aggregate}({left_operand}, {right_operand})"
+                    ));
                 }
                 if left.ty.as_ref().is_some_and(Type::is_tensor)
                     || right.ty.as_ref().is_some_and(Type::is_tensor)
@@ -1025,6 +1061,42 @@ impl Emitter<'_> {
         args: &[Expr],
         result: &Expr,
     ) -> Result<String, String> {
+        if name == "set_seed" {
+            let seed = self.expr(&args[0])?;
+            return Ok(format!("sv_set_seed({seed} as u64)"));
+        }
+        if matches!(name, "to_f32" | "to_f64") {
+            let target_dtype = if name == "to_f32" {
+                TensorDtype::F32
+            } else {
+                TensorDtype::F64
+            };
+            let target_scalar = scalar_type_for_dtype(&target_dtype);
+            let source_type = args[0]
+                .ty
+                .as_ref()
+                .ok_or_else(|| "内部错误：dtype 转换参数缺少类型".to_string())?;
+            return match source_type {
+                Type::Tensor { dtype, .. } => {
+                    if *dtype == target_dtype {
+                        self.expr(&args[0])
+                    } else {
+                        let operand = self.tensor_operand_ref(&args[0])?;
+                        Ok(format!(
+                            "sv_tensor_to_{}({operand})",
+                            tensor_dtype_suffix(&target_dtype)
+                        ))
+                    }
+                }
+                ty if ty.is_numeric() => {
+                    let text = self.expr(&args[0])?;
+                    self.coerce(text, Some(ty), &target_scalar)
+                }
+                other => Err(format!(
+                    "内部错误：dtype 转换参数类型为 {other}，不是数值或 Tensor"
+                )),
+            };
+        }
         let (dtype, suffix) = match name {
             "sum" | "mean" => match result.ty.as_ref() {
                 Some(Type::F32) => (TensorDtype::F32, "f32"),
@@ -1053,6 +1125,10 @@ impl Emitter<'_> {
                 "sv_tensor_ones_{suffix}({})",
                 self.dim_vec_expression(args)?
             )),
+            "randn" => Ok(format!(
+                "sv_tensor_randn_{suffix}({})",
+                self.dim_vec_expression(args)?
+            )),
             "full" => {
                 let (dims, fill) = args.split_at(args.len() - 1);
                 let scalar_type = scalar_type_for_dtype(&dtype);
@@ -1068,7 +1144,8 @@ impl Emitter<'_> {
                 let dims = self.dim_vec_expression(&args[1..])?;
                 Ok(format!("sv_tensor_reshape({source}, {dims})"))
             }
-            "sum" | "mean" | "relu" | "silu" | "softmax" => {
+            "sum" | "mean" | "relu" | "silu" | "softmax" | "abs" | "sqrt" | "exp" | "log"
+            | "sigmoid" | "tanh" => {
                 let argument = self.tensor_operand_ref(&args[0])?;
                 Ok(format!("sv_tensor_{name}_{suffix}({argument})"))
             }

@@ -48,7 +48,7 @@ static SV_MAYBE_UNUSED char *sv_format(const char *format, ...) {
 pub fn generate_c(checked: &CheckedProgram) -> Result<String, String> {
     if crate::semantic::program_uses_tensor(checked) {
         return Err(
-            "Tensor CPU 运算在 v0.2 仅支持默认 Rust 后端；可选 C11 后端暂不支持 Tensor".into(),
+            "Tensor/随机 CPU 运行时在 v0.2 仅支持默认 Rust 后端；可选 C11 后端暂不支持 Tensor 或 set_seed".into(),
         );
     }
     let mut out = String::from(C_RUNTIME);
@@ -371,6 +371,18 @@ fn emit_expr(expression: &Expr, checked: &CheckedProgram) -> Result<String, Stri
             Err("内部错误：C 后端不支持 Tensor".into())
         }
         ExprKind::Call { name, args } if name == "print" => emit_print(args, checked),
+        ExprKind::Call { name, args } if matches!(name.as_str(), "to_f32" | "to_f64") => {
+            let target = if name == "to_f32" {
+                Type::F32
+            } else {
+                Type::F64
+            };
+            let argument = args
+                .first()
+                .ok_or_else(|| format!("内部错误：`{name}` 缺少参数"))?;
+            let text = emit_expr(argument, checked)?;
+            coerce_c_text(text, argument.ty.as_ref(), &target)
+        }
         ExprKind::Call { name, args } => {
             let params = checked
                 .function_types
