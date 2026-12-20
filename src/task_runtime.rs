@@ -530,15 +530,20 @@ pub(crate) fn sv_task_run_one() -> bool {
     let Some((id, handle)) = sv_task_next_ready() else {
         return false;
     };
-    let caller_running = {
+    let (caller_running, caller_current) = {
         let sched = sv_task_rt_state();
         // The context that is executing this call becomes the driver: either
-        // the main context or an outer task running a nested scheduling round.
+        // the main context (current == 0) or an outer task running a nested
+        // scheduling round (current == that task's id, e.g. the task executing
+        // `server.listen(...)`). Both pieces of state must be restored when
+        // control comes back here, otherwise the outer task would keep running
+        // with `current == 0` and be mistaken for top-level code.
         let caller = sched.running;
+        let caller_current = sched.current;
         sched.drivers.push(caller);
         sched.current = id;
         sched.running = handle;
-        caller
+        (caller, caller_current)
     };
     unsafe { sv_os_resume(caller_running, handle) };
     let finished = {
@@ -546,7 +551,7 @@ pub(crate) fn sv_task_run_one() -> bool {
         sched.drivers.pop();
         // Control is back in the caller's context: restore it as the running one.
         sched.running = caller_running;
-        sched.current = 0;
+        sched.current = caller_current;
         sched.entries[id].finished
     };
     if finished {

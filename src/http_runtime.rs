@@ -166,9 +166,13 @@ impl SvResponse {
         }
         self.headers.push((name, value));
     }
-    pub(crate) fn sv_with_header(mut self, name: String, value: String) -> Self {
-        self.sv_set_header(name, value);
-        self
+    /// Returns a copy of this response with the header added or replaced. The
+    /// receiver is only borrowed: the original value keeps its headers and can
+    /// still be used (value semantics for `Response`, as documented).
+    pub(crate) fn sv_with_header(&self, name: String, value: String) -> Self {
+        let mut copy = self.clone();
+        copy.sv_set_header(name, value);
+        copy
     }
 }
 
@@ -894,38 +898,67 @@ impl SvIo for SvMemIo {
 fn sv_reason_phrase(status: u16) -> &'static str {
     match status {
         100 => "Continue",
+        101 => "Switching Protocols",
+        102 => "Processing",
+        103 => "Early Hints",
         200 => "OK",
         201 => "Created",
         202 => "Accepted",
+        203 => "Non-Authoritative Information",
         204 => "No Content",
+        205 => "Reset Content",
         206 => "Partial Content",
+        207 => "Multi-Status",
+        208 => "Already Reported",
+        226 => "IM Used",
+        300 => "Multiple Choices",
         301 => "Moved Permanently",
         302 => "Found",
         303 => "See Other",
         304 => "Not Modified",
+        305 => "Use Proxy",
         307 => "Temporary Redirect",
         308 => "Permanent Redirect",
         400 => "Bad Request",
         401 => "Unauthorized",
+        402 => "Payment Required",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        407 => "Proxy Authentication Required",
         408 => "Request Timeout",
         409 => "Conflict",
         410 => "Gone",
         411 => "Length Required",
+        412 => "Precondition Failed",
         413 => "Payload Too Large",
         414 => "URI Too Long",
         415 => "Unsupported Media Type",
+        416 => "Range Not Satisfiable",
+        417 => "Expectation Failed",
+        418 => "I'm a Teapot",
+        421 => "Misdirected Request",
         422 => "Unprocessable Entity",
+        423 => "Locked",
+        424 => "Failed Dependency",
+        425 => "Too Early",
+        426 => "Upgrade Required",
+        428 => "Precondition Required",
         429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        451 => "Unavailable For Legal Reasons",
         500 => "Internal Server Error",
         501 => "Not Implemented",
         502 => "Bad Gateway",
         503 => "Service Unavailable",
         504 => "Gateway Timeout",
         505 => "HTTP Version Not Supported",
+        506 => "Variant Also Negotiates",
+        507 => "Insufficient Storage",
+        508 => "Loop Detected",
+        510 => "Not Extended",
+        511 => "Network Authentication Required",
         _ => "Unknown",
     }
 }
@@ -1112,13 +1145,38 @@ fn sv_read_request(
     io: &mut dyn SvIo,
     pending: &mut Vec<u8>,
     cfg: &SvHttpConfig,
+    head_only: &mut bool,
 ) -> Result<SvReqHead, SvHeadReject> {
     let mut buf = core::mem::take(pending);
+    // Track whether the request being parsed is a HEAD request from the very
+    // first bytes, so parse-stage rejects can be sent without a message body.
+    *head_only = buf.starts_with(b"HEAD ");
     // Phase 0: wait for the first byte of a new request without consuming state.
+    // A readable probe may report false when the peer has already closed (EOF):
+    // read one chunk to distinguish "idle but open" from "closed without data".
     let idle_deadline = sv_now_ms().saturating_add(cfg.timeout_ms);
-    loop {
-        if !buf.is_empty() || io.readable() {
+    while buf.is_empty() {
+        if io.readable() {
             break;
+        }
+        // Try a non-blocking read so an already-terminated peer is noticed now
+        // rather than after the whole idle budget (socket recv/send return 0 on
+        // orderly close; the in-memory transport returns Eof at end of input).
+        let mut probe = [0u8; SV_HTTP_RECV_CHUNK];
+        match io.read(&mut probe) {
+            SvIoRead::Data(count) => {
+                buf.extend_from_slice(&probe[..count]);
+                *head_only = buf.starts_with(b"HEAD ");
+                break;
+            }
+            SvIoRead::Eof => return Err(SvHeadReject::Closed),
+            SvIoRead::Error(_) => {
+                return Err(SvHeadReject::Reject {
+                    status: 400,
+                    detail: "读取请求头时套接字出错".into(),
+                });
+            }
+            SvIoRead::WouldBlock => {}
         }
         if sv_now_ms() >= idle_deadline {
             return Err(SvHeadReject::Closed);
@@ -1163,7 +1221,9 @@ fn sv_read_request(
             });
         }
         match sv_read_more(io, &mut buf, head_deadline) {
-            Ok(()) => {}
+            Ok(()) => {
+                *head_only = buf.starts_with(b"HEAD ");
+            }
             Err("读取超时") => {
                 return Err(SvHeadReject::Reject {
                     status: 408,
@@ -1226,6 +1286,7 @@ fn sv_read_request(
             detail: format!("请求行 `{request_line}` 不是 `方法 目标 HTTP/版本` 三部分格式"),
         });
     };
+    *head_only = method == "HEAD";
     if method.is_empty() || method.len() > 16 || !method.bytes().all(|b| b.is_ascii_uppercase()) {
         return Err(SvHeadReject::Reject {
             status: 400,
@@ -1523,6 +1584,14 @@ fn sv_serialize_response(
         "Connection: keep-alive\r\n"
     });
     head.push_str("\r\n");
+    if (100..200).contains(&status) {
+        // An interim 1xx status is not a final response: the server never sends
+        // a handler's 1xx as the result of a request, while `Expect:
+        // 100-continue` interim responses are emitted by the parser itself.
+        return Err(format!(
+            "处理器不能返回 1xx 临时状态码 {status}；请返回 200..999 的最终状态码（100 Continue 由运行时自动处理）"
+        ));
+    }
     let body = if bodyless_status || head_only {
         Vec::new()
     } else {
@@ -1532,7 +1601,10 @@ fn sv_serialize_response(
 }
 
 /// Sends a framework-generated error response (always `Connection: close`).
-fn sv_send_error_response(io: &mut dyn SvIo, status: u16, allow: Option<&str>) {
+/// A response to a `HEAD` request never carries a message body (RFC 9110
+/// §9.3.2), including framework-generated error pages; the `Content-Length`
+/// still announces the size the equivalent `GET` error page would have.
+fn sv_send_error_response(io: &mut dyn SvIo, status: u16, allow: Option<&str>, head_only: bool) {
     let reason = sv_reason_phrase(status);
     let body = format!("{status} {reason}\n");
     let mut head = format!("HTTP/1.1 {status} {reason}\r\n");
@@ -1543,7 +1615,9 @@ fn sv_send_error_response(io: &mut dyn SvIo, status: u16, allow: Option<&str>) {
     head.push_str(&format!("Content-Length: {}\r\n", body.len()));
     head.push_str("Connection: close\r\n\r\n");
     let mut payload = head.into_bytes();
-    payload.extend_from_slice(body.as_bytes());
+    if !head_only {
+        payload.extend_from_slice(body.as_bytes());
+    }
     let _ = sv_send_all(io, &payload, SV_HTTP_WRITE_TIMEOUT_MS);
 }
 
@@ -1556,7 +1630,11 @@ fn sv_http_connection_loop(io: &mut dyn SvIo, peer: &str) {
     let mut first_request = true;
     loop {
         let cfg = sv_http_config();
-        let head = match sv_read_request(io, &mut pending, &cfg) {
+        // A HEAD request must get no message body even when parsing fails or a
+        // handler returns an unserializable response. `sv_read_request` reports
+        // the method it saw through `head_only` on both success and failure.
+        let mut head_only = pending.starts_with(b"HEAD ");
+        let head = match sv_read_request(io, &mut pending, &cfg, &mut head_only) {
             Ok(head) => head,
             Err(SvHeadReject::Closed) => {
                 if first_request {
@@ -1570,10 +1648,11 @@ fn sv_http_connection_loop(io: &mut dyn SvIo, peer: &str) {
                     "来自 {peer} 的请求被拒绝：{status} {}（{detail}）",
                     sv_reason_phrase(status)
                 ));
-                sv_send_error_response(io, status, None);
+                sv_send_error_response(io, status, None, head_only);
                 break;
             }
         };
+        head_only = head.method == "HEAD";
         let (handler, allowed) = sv_lookup_route(&head.method, &head.path);
         let mut close_after = !head.keep_alive;
         let mut response = if let Some(handler) = handler {
@@ -1612,7 +1691,7 @@ fn sv_http_connection_loop(io: &mut dyn SvIo, peer: &str) {
         if (500..600).contains(&response.status) {
             close_after = true;
         }
-        match sv_serialize_response(&response, close_after, head.method == "HEAD") {
+        match sv_serialize_response(&response, close_after, head_only) {
             Ok((mut head_bytes, body)) => {
                 head_bytes.extend_from_slice(&body);
                 if let Err(message) = sv_send_all(io, &head_bytes, SV_HTTP_WRITE_TIMEOUT_MS) {
@@ -1624,7 +1703,7 @@ fn sv_http_connection_loop(io: &mut dyn SvIo, peer: &str) {
                 sv_http_log(&format!(
                     "来自 {peer} 的响应无效（已改为返回 500）：{message}"
                 ));
-                sv_send_error_response(io, 500, None);
+                sv_send_error_response(io, 500, None, head_only);
                 break;
             }
         }

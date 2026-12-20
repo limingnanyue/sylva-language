@@ -55,7 +55,7 @@ pub fn program_uses_tensor(checked: &CheckedProgram) -> bool {
 fn type_contains_tensor(ty: &Type) -> bool {
     match ty {
         Type::Tensor { .. } => true,
-        Type::Ref { inner, .. } => type_contains_tensor(inner),
+        Type::Ref { inner, .. } | Type::Task { inner } => type_contains_tensor(inner),
         _ => false,
     }
 }
@@ -158,6 +158,7 @@ pub fn check(mut program: Program) -> Result<CheckedProgram, String> {
         module_aliases: HashSet::new(),
         server_singletons: HashSet::new(),
         consumed_server_singletons: HashSet::new(),
+        bound_module_aliases: HashSet::new(),
         signature_http_types: HashSet::new(),
         registered_routes: Vec::new(),
     };
@@ -269,6 +270,9 @@ struct Checker {
     server_singletons: HashSet<String>,
     /// Server singleton names already claimed by an executed import statement.
     consumed_server_singletons: HashSet<String>,
+    /// Module aliases (from `import sylva.http as alias`) already claimed by an
+    /// executed import statement; helps reject duplicate aliases.
+    bound_module_aliases: HashSet<String>,
     /// HTTP type names made available by top-level `from sylva.http import ...`
     /// statements (pre-scanned so function signatures can use them).
     signature_http_types: HashSet<String>,
@@ -372,6 +376,20 @@ impl Checker {
             } => {
                 if self.scopes.last().unwrap().contains_key(name) {
                     return Err(error(*span, format!("变量 `{name}` 在当前代码块重复定义")));
+                }
+                if self.bound_module_aliases.contains(name) {
+                    return Err(error(
+                        *span,
+                        format!(
+                            "`{name}` 已被导入的模块别名占用，不能重新定义为变量；请换用其它名称"
+                        ),
+                    ));
+                }
+                if self.consumed_server_singletons.contains(name) {
+                    return Err(error(
+                        *span,
+                        format!("`{name}` 已被导入的 `sylva.http` 服务器单例占用，不能重新定义为变量；请换用其它名称"),
+                    ));
                 }
                 if *ty == Some(Type::Void) {
                     return Err(error(*span, "变量不能使用 void 类型"));
@@ -603,8 +621,17 @@ impl Checker {
                     .clone()
                     .ok_or_else(|| error(*span, "return 只能出现在函数中"))?;
                 if expected == Type::Void {
-                    if value.is_some() {
-                        return Err(error(*span, "void 函数不能返回值"));
+                    if let Some(value) = value {
+                        // `return await(task)` where the awaited result is void
+                        // performs the cooperative wait and then returns; any
+                        // other value in a void function is still an error.
+                        let actual = self.check_expr(value, Some(&Type::Void), false)?;
+                        let awaited_void = actual == Type::Void
+                            && matches!(value.kind, ExprKind::Call { ref name, .. } if name == "await")
+                            || actual == Type::Never;
+                        if !awaited_void {
+                            return Err(error(*span, "void 函数不能返回值"));
+                        }
                     }
                 } else if let Some(value) = value {
                     let actual = self.check_expr(value, Some(&expected), false)?;
@@ -735,7 +762,22 @@ impl Checker {
                 return Err(error(span, format!("模块别名 `{alias}` 与已有名称冲突")));
             }
             // Module aliases are pre-registered by `prescan_http_imports` so
-            // that function bodies can use them; inserting again is harmless.
+            // that function bodies can use them; the second statement claiming
+            // the same alias is a duplicate import. A module alias may not
+            // share a name with a `server` singleton or imported type either.
+            if self.bound_module_aliases.contains(&alias)
+                || self.consumed_server_singletons.contains(&alias)
+                || self.bindings.values().any(|info| {
+                    info.name == alias
+                        && matches!(info.ty, Type::Request | Type::Response | Type::Server)
+                })
+            {
+                return Err(error(
+                    span,
+                    format!("模块别名 `{alias}` 与已有导入重复或冲突"),
+                ));
+            }
+            self.bound_module_aliases.insert(alias.clone());
             self.module_aliases.insert(alias.clone());
             bindings_out.push((String::new(), 0));
             return Ok(());
@@ -775,6 +817,7 @@ impl Checker {
                     self.signature_http_types.insert(local.clone());
                     if self.scopes.iter().any(|scope| scope.contains_key(&local))
                         || self.consumed_server_singletons.contains(&local)
+                        || self.bound_module_aliases.contains(&local)
                     {
                         return Err(error(
                             span,
@@ -790,8 +833,13 @@ impl Checker {
                     // Prescan pre-registers the first binding of each name, so
                     // bindings already consumed by an earlier import statement
                     // (or a user variable of the same name) are duplicates.
-                    if self.server_singletons.contains(&local)
-                        && self.consumed_server_singletons.contains(&local)
+                    if (self.server_singletons.contains(&local)
+                        && self.consumed_server_singletons.contains(&local))
+                        || self.bound_module_aliases.contains(&local)
+                        || self.bindings.values().any(|info| {
+                            info.name == local
+                                && matches!(info.ty, Type::Request | Type::Response | Type::Server)
+                        })
                     {
                         return Err(error(
                             span,
@@ -975,6 +1023,12 @@ impl Checker {
                         if value_type.is_reference() {
                             return Err(error(value.span, "f-string 不能插入引用；请先解引用"));
                         }
+                        if let Some(message) = unprintable_value_hint(&value_type) {
+                            return Err(error(
+                                value.span,
+                                message.replace("print 不能输出", "f-string 不能插入"),
+                            ));
+                        }
                     }
                 }
                 Type::String
@@ -1068,6 +1122,12 @@ impl Checker {
                 }
                 if operand_type.is_reference() {
                     return Err(error(expression.span, "v0.2 不支持嵌套引用"));
+                }
+                if operand_type == Type::Server {
+                    return Err(error(
+                        expression.span,
+                        "不能借用 `server` 单例或 `Server` 类型值；`server` 是零大小全局对象，请直接访问 `server.route(...)`、`server.max_body` 等成员",
+                    ));
                 }
                 let actual = Type::Ref {
                     mutable,
@@ -1193,6 +1253,9 @@ impl Checker {
                         }
                         if arg_type == Type::Handler {
                             return Err(error(arg.span, "print 不能输出路由处理器函数名"));
+                        }
+                        if let Some(message) = unprintable_value_hint(&arg_type) {
+                            return Err(error(arg.span, message));
                         }
                     }
                     Type::Void
@@ -3114,6 +3177,29 @@ fn direct_module_alias(object: &Expr, module_aliases: &HashSet<String>) -> Optio
         Some(name.clone())
     } else {
         None
+    }
+}
+
+/// Returns a targeted diagnostic for handle-like types that have no textual
+/// representation and therefore cannot be passed to `print` or interpolated in
+/// an f-string (which would otherwise fail in the generated Rust code).
+fn unprintable_value_hint(ty: &Type) -> Option<String> {
+    match ty {
+        Type::Task { inner } => Some(format!(
+            "print 不能输出任务句柄 Task[{inner}]；请先用 `await(task)` 取回结果再打印"
+        )),
+        Type::Request => Some(
+            "print 不能输出 Request 对象；请打印它的字段或访问器（如 req.method、req.path、req.body）"
+                .into(),
+        ),
+        Type::Response => Some(
+            "print 不能输出 Response 对象；请打印它的字段（如 resp.status、resp.body、resp.body_hex）"
+                .into(),
+        ),
+        Type::Server => Some(
+            "print 不能输出 server 服务器对象；可打印 server.routes、server.max_body 等属性".into(),
+        ),
+        _ => None,
     }
 }
 

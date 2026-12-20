@@ -37,17 +37,40 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
         return Err("缺少命令".into());
     };
     if command == "--help" || command == "-h" || command == "help" {
+        if let Some(extra) = args.get(1) {
+            return Err(format!("`{command}` 不接受参数 `{extra}`"));
+        }
         print_usage();
         return Ok(());
     }
     if command == "--version" || command == "-V" || command == "version" {
+        if let Some(extra) = args.get(1) {
+            return Err(format!("`{command}` 不接受参数 `{extra}`"));
+        }
         println!("sylva {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
-    let source = args
-        .get(1)
-        .filter(|arg| !arg.starts_with('-'))
-        .ok_or_else(|| format!("命令 `{command}` 缺少 .syl 源文件"))?;
+    // Validate the sub-command before touching the filesystem so that a typo
+    // in the command is not reported as a missing source file.
+    let known = matches!(command, "check" | "build" | "run");
+    if !known {
+        if command.starts_with('-') {
+            return Err(format!(
+                "未知选项 `{command}`。运行 `sylva --help` 查看用法"
+            ));
+        }
+        return Err(format!(
+            "未知命令 `{command}`。可用命令：check、build、run；运行 `sylva --help` 查看用法"
+        ));
+    }
+    let Some(source) = args.get(1).filter(|arg| !arg.starts_with('-')) else {
+        let usage = match command {
+            "check" => "sylva check <source.syl>",
+            "build" => "sylva build <source.syl> [-o <output>] [--emit-c] [--cc <compiler>]",
+            _ => "sylva run <source.syl> [-o <output>]",
+        };
+        return Err(format!("命令 `{command}` 缺少 .syl 源文件；用法：{usage}"));
+    };
     let source_path = PathBuf::from(source);
     let text = fs::read_to_string(&source_path)
         .map_err(|e| format!("无法读取 {}：{e}", source_path.display()))?;
@@ -93,7 +116,9 @@ fn run_cli(args: Vec<String>) -> Result<(), String> {
             }
             Ok(())
         }
-        other => Err(format!("未知命令 `{other}`。运行 `sylva --help` 查看用法")),
+        other => Err(format!(
+            "未知命令 `{other}`。可用命令：check、build、run；运行 `sylva --help` 查看用法"
+        )),
     }
 }
 

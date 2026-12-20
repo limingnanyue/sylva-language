@@ -365,6 +365,15 @@ impl Emitter<'_> {
                         .return_type
                         .as_ref()
                         .ok_or_else(|| "内部错误：return 缺少函数返回类型".to_string())?;
+                    if *target == Type::Void {
+                        // `return await(task)` where the task's result is void:
+                        // wait for completion (propagating any failure) and
+                        // then return from the void function.
+                        let waited = self.expr(value)?;
+                        line(out, depth, &format!("let _ = {waited};"));
+                        line(out, depth, "return;");
+                        return Ok(());
+                    }
                     let text = if let Some(call) = self.http_builtin_expr(value)? {
                         call
                     } else {
@@ -514,8 +523,17 @@ impl Emitter<'_> {
                 let name = ident(binding);
                 if matches!(
                     expression.ty,
-                    Some(Type::String) | Some(Type::Tensor { .. })
+                    Some(Type::String)
+                        | Some(Type::Tensor { .. })
+                        | Some(Type::Response)
+                        | Some(Type::Request)
+                        | Some(Type::Task { .. })
                 ) {
+                    // Value semantics: strings, tensors and the handle-like
+                    // HTTP/task values are reference-counted, so reading a
+                    // variable hands out a cheap clone. Method receivers are
+                    // emitted as plain places by `expr_for_http_receiver`
+                    // (set_header mutates the variable itself).
                     Ok(format!("{name}.clone()"))
                 } else {
                     Ok(name)
@@ -1050,35 +1068,7 @@ impl Emitter<'_> {
         _result: &Expr,
     ) -> Result<String, String> {
         match name {
-            "spawn" => {
-                let task = &args[0];
-                // The spawned expression is evaluated inside the new task
-                // (call-by-name, like the cooperative task queue): arguments
-                // and expressions are re-evaluated on first resume of the task
-                // and `let` values are captured by value at `spawn` time.
-                let raw = if let ExprKind::Call {
-                    name: function,
-                    args: call_args,
-                } = &task.kind
-                {
-                    if self.checked.function_types.contains_key(function) {
-                        let mut rendered = Vec::new();
-                        for (arg, param) in call_args
-                            .iter()
-                            .zip(self.checked.function_types[function].0.iter())
-                        {
-                            let text = self.expr(arg)?;
-                            rendered.push(self.coerce(text, arg.ty.as_ref(), param)?);
-                        }
-                        format!("{}({})", function_name(function), rendered.join(", "))
-                    } else {
-                        self.expr(task)?
-                    }
-                } else {
-                    self.expr(task)?
-                };
-                Ok(format!("sv_task_rt::sv_task_spawn(move || {{ {raw} }})"))
-            }
+            "spawn" => self.spawn_expression(&args[0]),
             "await" => {
                 let handle = self.expr(&args[0])?;
                 Ok(format!("sv_task_rt::sv_task_await_or_fail(&({handle}))"))
@@ -1097,6 +1087,113 @@ impl Emitter<'_> {
         }
     }
 
+    /// Emits `spawn(expr)`. The spawned expression is evaluated inside the new
+    /// task on its first resume. The `move ||` closure captures every variable
+    /// the expression mentions **by value**, as the task-boundary rule
+    /// requires: reference-counted values (`String`, `Tensor`, `Task`,
+    /// `Response`, `Request`) are cloned into a shadow local at `spawn` time,
+    /// so the caller keeps its own variable untouched and the task owns an
+    /// independent snapshot (later mutation of the caller's variable is not
+    /// observed by the task, matching copy semantics for scalars).
+    fn spawn_expression(&self, task: &Expr) -> Result<String, String> {
+        let raw = if let ExprKind::Call {
+            name: function,
+            args: call_args,
+        } = &task.kind
+        {
+            if self.checked.function_types.contains_key(function) {
+                let mut rendered = Vec::new();
+                for (arg, param) in call_args
+                    .iter()
+                    .zip(self.checked.function_types[function].0.iter())
+                {
+                    let text = self.expr(arg)?;
+                    rendered.push(self.coerce(text, arg.ty.as_ref(), param)?);
+                }
+                format!("{}({})", function_name(function), rendered.join(", "))
+            } else {
+                self.expr(task)?
+            }
+        } else {
+            self.expr(task)?
+        };
+        let mut captured = Vec::new();
+        self.collect_task_handle_captures(task, &mut captured);
+        if captured.is_empty() {
+            return Ok(format!("sv_task_rt::sv_task_spawn(move || {{ {raw} }})"));
+        }
+        let declarations = captured
+            .iter()
+            .map(|(local, original)| format!("let {local} = {original}.clone();"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        Ok(format!(
+            "{{ {declarations} sv_task_rt::sv_task_spawn(move || {{ {raw} }}) }}"
+        ))
+    }
+
+    /// Collects `(fresh_local_name, original_variable)` for every reference-counted
+    /// variable (`String`, `Tensor`, `Task`, `Response`, `Request`) referenced by a
+    /// spawned expression. The expression itself is not rewritten: each fresh
+    /// local is declared in the enclosing block with the same identifier the
+    /// emitter already produced for the variable, so the `move ||` closure
+    /// captures the shadow clone while the original binding stays valid.
+    fn collect_task_handle_captures(&self, expression: &Expr, out: &mut Vec<(String, String)>) {
+        match &expression.kind {
+            ExprKind::Name(_) => {
+                let reference_counted = matches!(
+                    expression.ty,
+                    Some(Type::String)
+                        | Some(Type::Tensor { .. })
+                        | Some(Type::Task { .. })
+                        | Some(Type::Response)
+                        | Some(Type::Request)
+                );
+                if reference_counted {
+                    if let Some(binding) = expression.binding {
+                        let local = ident(binding);
+                        if !out.iter().any(|(existing, _)| existing == &local) {
+                            out.push((local.clone(), local));
+                        }
+                    }
+                }
+            }
+            ExprKind::Unary { value, .. }
+            | ExprKind::Ref { value, .. }
+            | ExprKind::Deref { value }
+            | ExprKind::Transpose { value } => self.collect_task_handle_captures(value, out),
+            ExprKind::Arg { value, .. } => self.collect_task_handle_captures(value, out),
+            ExprKind::Member { object, .. } => self.collect_task_handle_captures(object, out),
+            ExprKind::Binary { left, right, .. } => {
+                self.collect_task_handle_captures(left, out);
+                self.collect_task_handle_captures(right, out);
+            }
+            ExprKind::TensorLiteral(items) => {
+                for item in items {
+                    self.collect_task_handle_captures(item, out);
+                }
+            }
+            ExprKind::FString(parts) => {
+                for part in parts {
+                    if let FStringPart::Value(value) = part {
+                        self.collect_task_handle_captures(value, out);
+                    }
+                }
+            }
+            ExprKind::Call { args, .. } => {
+                for arg in args {
+                    self.collect_task_handle_captures(arg, out);
+                }
+            }
+            ExprKind::MethodCall { object, args, .. } => {
+                self.collect_task_handle_captures(object, out);
+                for arg in args {
+                    self.collect_task_handle_captures(arg, out);
+                }
+            }
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::String(_) => {}
+        }
+    }
     fn fresh_temp(&self) -> String {
         let index = self.temp_counter.get();
         self.temp_counter.set(index + 1);
@@ -1222,7 +1319,18 @@ impl Emitter<'_> {
 
     fn expr_for_http_receiver(&self, expression: &Expr) -> Result<String, String> {
         match &expression.kind {
-            ExprKind::Name(_) => self.expr(expression),
+            ExprKind::Name(_) => {
+                // A variable receiver must stay a place expression:
+                // `set_header` mutates it in place, `with_header` borrows it.
+                // Never clone here (the `server` singleton has no binding and
+                // falls through to the generic path).
+                if let Some(binding) = expression.binding {
+                    let _ = self.binding(binding)?;
+                    Ok(ident(binding))
+                } else {
+                    self.expr(expression)
+                }
+            }
             ExprKind::Deref { value } => {
                 // `&mut Response` / `&mut Server` receiver.
                 let Some(ref_id) = value.binding else {
@@ -1382,6 +1490,12 @@ impl Emitter<'_> {
         let mut names = Vec::new();
         for (index, arg) in args.iter().enumerate() {
             let name = self.fresh_temp();
+            // Each argument is bound in source order before the single
+            // `format!` call runs, so side effects (prints, `await`, user
+            // calls) happen strictly left to right. A tensor variable is only
+            // shown by reference when no later argument can call a user
+            // function that might mutate it through a `&mut` reference;
+            // otherwise an owned snapshot is bound first.
             let later_may_call = args[index + 1..].iter().any(expr_may_call_user_function);
             let expression = self.display_expr(arg, !later_may_call)?;
             names.push(name.clone());
@@ -1412,6 +1526,13 @@ impl Emitter<'_> {
                 FStringPart::Value(value) => {
                     format.push_str("{}");
                     let name = self.fresh_temp();
+                    // Every interpolation is evaluated into its own binding in
+                    // source order before `format!` runs. Letting `format!`
+                    // evaluate the expression lazily reordered side effects
+                    // (prints, user calls and especially `await`) relative to
+                    // the other interpolations and broke left-to-right
+                    // evaluation. Tensors are borrowed only when no later
+                    // interpolation can mutate them through a user call.
                     let later_may_call = parts[part_index + 1..].iter().any(|later| match later {
                         FStringPart::Value(value) => expr_may_call_user_function(value),
                         FStringPart::Text(_) => false,
@@ -1473,11 +1594,17 @@ fn block_expression(bindings: &[(String, String)], tail: String) -> String {
     out
 }
 
+/// Conservative "might have observable side effects or mutate borrowed data"
+/// test used when ordering print/f-string argument evaluation. User function
+/// calls and await/spawn/raise/sleep builtins may run arbitrary code; `print`
+/// itself is handled as a nested formatting expression, and pure tensor
+/// constructors/math do not touch variables captured by reference.
 fn expr_may_call_user_function(expression: &Expr) -> bool {
     match &expression.kind {
         ExprKind::Call { name, args } => {
-            (name != "print" && !is_tensor_builtin(name))
-                || args.iter().any(expr_may_call_user_function)
+            let pure_builtin =
+                name == "print" || (is_tensor_builtin(name) && !matches!(name.as_str(), "randn"));
+            !pure_builtin || args.iter().any(expr_may_call_user_function)
         }
         ExprKind::Unary { value, .. }
         | ExprKind::Ref { value, .. }
@@ -1503,7 +1630,6 @@ fn expr_may_call_user_function(expression: &Expr) -> bool {
         | ExprKind::Name(_) => false,
     }
 }
-
 fn format_args(values: Vec<String>) -> String {
     if values.is_empty() {
         String::new()

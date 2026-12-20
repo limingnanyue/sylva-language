@@ -2144,3 +2144,973 @@ fn help_and_version_describe_v03_capabilities() {
     assert!(text.contains("sylva.http"), "{text}");
     assert!(text.contains("spawn") || text.contains("协程"), "{text}");
 }
+
+// ===========================================================================
+// 6. Regression tests found while auditing 0.3.0-test.1
+// ===========================================================================
+
+#[test]
+fn tasks_continue_correctly_after_driving_a_nested_scheduling_round() {
+    // A task that calls `server.listen(...)` drives the scheduler itself. Once
+    // it returns, the outer task must still be recognised as the current task:
+    // otherwise `raise` is mistaken for a top-level failure, `sleep_ms` blocks
+    // the whole thread and `await` parks without a waiter. Regression for the
+    // nested `sv_task_run_one` clobbering `sched.current`.
+    let program = r#"
+from sylva.http import Request, Response, server
+
+def stopper(millis: i64) -> i64:
+    sleep_ms(millis)
+    server.shutdown()
+    return 7
+
+def ticker() -> string:
+    for i in range(3):
+        print("tick", i)
+        sleep_ms(15)
+    return "ticker-done"
+
+def serve() -> string:
+    server.listen("127.0.0.1:18471")
+    print("returned from listen")
+    let tk = spawn(ticker())
+    sleep_ms(70)
+    let joined = await(tk)
+    yield_now()
+    print("serve done", joined)
+    return f"serve:{joined}"
+
+let s = spawn(stopper(120))
+let t = spawn(serve())
+print("RESULT", await(t), await(s))
+
+def boom_after() -> i64:
+    server.listen("127.0.0.1:18472")
+    print("second server returned")
+    raise("after-listen-failure")
+
+let s2 = spawn(stopper(60))
+let t2 = spawn(boom_after())
+let value = await(t2)
+print("never", value)
+"#;
+    let project = TempProject::new("post_listen");
+    let (out, ok, err) = run_source(&project, program, "post_listen.exe");
+    assert!(
+        !ok,
+        "the raise after the second listen must fail the task and exit non-zero:\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    // First phase completed with the task sleep actually cooperating: the
+    // ticker ran while `serve` was sleeping.
+    assert!(out.contains("returned from listen"), "{out}");
+    let ticks: Vec<&str> = out
+        .lines()
+        .filter(|line| line.starts_with("tick "))
+        .collect();
+    assert_eq!(ticks, ["tick 0", "tick 1", "tick 2"], "{out}");
+    assert!(out.contains("serve done ticker-done"), "{out}");
+    assert!(
+        out.contains("RESULT serve:ticker-done 7"),
+        "task after listen must return its own value and release its waiter:\n{out}"
+    );
+    // Second phase: the raise is attributed to the task (awaited failure), not
+    // reported as an immediate top-level abort, and the value is never printed.
+    assert!(!out.contains("never"), "{out}");
+    assert!(
+        err.contains("Sylva task runtime error") && err.contains("after-listen-failure"),
+        "{err}"
+    );
+    assert!(
+        !err.contains("程序退出，状态码 未知"),
+        "the process must exit through the task failure path:\n{err}"
+    );
+}
+
+#[test]
+fn spawn_captures_reference_counted_values_by_clone_snapshot() {
+    // Strings, tensors and Task handles are reference-counted. The `move ||`
+    // closure used to move the caller's variables into the task, so any later
+    // use of the original failed in rustc with E0382/E0505. They must be
+    // cloned into shadow captures at spawn time instead.
+    let program = r#"
+def shout(s: string) -> string:
+    return s
+
+def ident(s: string) -> string:
+    return s
+
+let label = "hello"
+let t = spawn(shout(label))
+print("label still:", label)
+print("task:", await(t))
+let twice = spawn(ident(label))
+print("label reuse:", label, await(twice))
+
+let dyn_text = "one"
+let snapshot = spawn(dyn_text)
+dyn_text = "two"
+print("snapshot:", await(snapshot), "now:", dyn_text)
+
+let vec: Tensor[f32, (3)] = [1, 2, 3]
+let sum_task = spawn(sum(vec))
+print("vec:", vec)
+print("sum:", await(sum_task))
+
+let doubled = spawn(double_all(vec))
+print("doubled:", await(doubled))
+print("vec after:", vec)
+
+def double_all(values: Tensor[f32, (N)]) -> Tensor[f32, (N)]:
+    return values + values
+"#;
+    let project = TempProject::new("capture_clone");
+    let out = run_ok(&project, program, "capture_clone.exe");
+    assert!(out.contains("label still: hello"), "{out}");
+    assert!(out.contains("task: hello"), "{out}");
+    assert!(out.contains("label reuse: hello hello"), "{out}");
+    assert!(out.contains("snapshot: one now: two"), "{out}");
+    assert!(out.contains("vec: tensor<f32, (3)>\n[1, 2, 3]"), "{out}");
+    assert!(out.contains("sum: 6"), "{out}");
+    assert!(
+        out.contains("doubled: tensor<f32, (3)>\n[2, 4, 6]"),
+        "{out}"
+    );
+    assert!(
+        out.contains("vec after: tensor<f32, (3)>\n[1, 2, 3]"),
+        "{out}"
+    );
+    // Task-handle captures are cloned as well, so a handle kept by the caller
+    // can be passed by value into a spawned function call expression and still
+    // be awaited by the caller afterwards. (A task result is moved out on its
+    // first successful await, so the two awaits happen in a defined order.)
+    let shared_handle = r#"
+def slow() -> i64:
+    yield_now()
+    return 41
+
+def plus_one(t: Task[i64]) -> i64:
+    return await(t) + 1
+
+let h = spawn(slow())
+let w = spawn(plus_one(h))
+print("waiter", await(w))
+print("caller again:", await(h))
+"#;
+    let out = run_fails(
+        &project,
+        shared_handle,
+        "capture_handle.exe",
+        &["任务结果已经被取走", "不能重复 await"],
+    );
+    assert!(out.contains("waiter 42"), "{out}");
+    assert!(!out.contains("caller again"), "{out}");
+
+    // Passing the same Task handle to two spawned function calls compiles and
+    // runs: each child task receives a cloned handle (they share one result).
+    let two_waiters = r#"
+def slow() -> i64:
+    yield_now()
+    return 41
+
+def plus_one(t: Task[i64]) -> i64:
+    return await(t) + 1
+
+let h = spawn(slow())
+let first = spawn(plus_one(h))
+let second = spawn(plus_one(h))
+print("first", await(first))
+print("second", await(second))
+print("caller", await(h))
+"#;
+    let out = run_fails(
+        &project,
+        two_waiters,
+        "capture_two_waiters.exe",
+        &["任务结果已经被取走"],
+    );
+    assert!(out.contains("first 42"), "{out}");
+    assert!(!out.contains("caller 41"), "{out}");
+
+    // A reference borrowed from a tensor variable stays valid across spawn
+    // because the task captures a snapshot instead of moving the variable.
+    let borrowed = r#"
+let x: Tensor[f32, (2)] = [1, 2]
+let r = &x
+let t = spawn(x + x)
+print("through ref:", *r)
+print("task:", await(t))
+print("original:", x)
+"#;
+    let out = run_ok(&project, borrowed, "capture_borrow.exe");
+    assert!(
+        out.contains("through ref: tensor<f32, (2)>\n[1, 2]"),
+        "{out}"
+    );
+    assert!(out.contains("task: tensor<f32, (2)>\n[2, 4]"), "{out}");
+    assert!(out.contains("original: tensor<f32, (2)>\n[1, 2]"), "{out}");
+}
+
+#[test]
+fn response_values_follow_value_semantics_and_can_be_read_repeatedly() {
+    let program = r#"
+from sylva.http import Request, Response, server
+
+def handler(req: Request) -> Response:
+    let original = Response(status=201, body="created")
+    let with_a = original.with_header("X-A", "1")
+    original.set_header("X-B", "2")
+    let st = original.status
+    let body = original.body
+    let n = original.body_len
+    let hex = original.body_hex
+    print("original:", st, body, n, hex)
+    print("with_a A/B:", with_a.header("X-A"), with_a.header("X-B"))
+    print("original B/A:", original.header("X-B"), original.header("X-A"))
+    return with_a
+
+server.route("POST", "/items", handler)
+print(server.debug_exchange("POST /items HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"))
+"#;
+    let project = TempProject::new("response_value");
+    let out = run_ok(&project, program, "response_value.exe");
+    assert!(
+        out.contains("original: 201 created 7 63726561746564"),
+        "{out}"
+    );
+    assert!(out.contains("with_a A/B: 1 "), "{out}");
+    assert!(out.contains("original B/A: 2 "), "{out}");
+    let normalized = crlf(&out);
+    assert!(normalized.contains("HTTP/1.1 201 Created"), "{out}");
+    assert!(normalized.contains("X-A: 1\r\n"), "{out:?}");
+    assert!(
+        !normalized.contains("X-B: 2\r\n"),
+        "with_header copy must not inherit later mutations of the original: {out:?}"
+    );
+}
+
+#[test]
+fn http_import_conflicts_and_shadowing_are_rejected() {
+    let project = TempProject::new("import_conflicts");
+    assert_check_fails(
+        &project,
+        "import sylva.http as http\nimport sylva.http as http\nprint(1)\n",
+        &["模块别名", "http", "重复"],
+    );
+    assert_check_fails(
+        &project,
+        "import sylva.http as s\nfrom sylva.http import server as s\nprint(1)\n",
+        &["重复", "s"],
+    );
+    assert_check_fails(
+        &project,
+        "from sylva.http import server as s\nimport sylva.http as s\nprint(1)\n",
+        &["模块别名", "重复", "s"],
+    );
+    assert_check_fails(
+        &project,
+        "import sylva.http as R\nfrom sylva.http import Response as R\nprint(1)\n",
+        &["重复", "R"],
+    );
+    assert_check_fails(
+        &project,
+        "import sylva.http as http\nlet http = 1\nprint(http)\n",
+        &["模块别名", "http"],
+    );
+    assert_check_fails(
+        &project,
+        "from sylva.http import server\nlet server = 1\nprint(server)\n",
+        &["服务器单例", "server"],
+    );
+    // Unrelated names and two different aliases remain valid.
+    assert_check_ok(
+        &project,
+        "import sylva.http as h1\nfrom sylva.http import server as srv\nprint(h1.server.routes, srv.routes)\n",
+    );
+    assert_check_ok(
+        &project,
+        "from sylva.http import server as first\nfrom sylva.http import server as second\nprint(first.routes, second.routes)\n",
+    );
+}
+
+#[test]
+fn handle_values_cannot_be_printed_or_borrowed_as_server() {
+    let project = TempProject::new("handles_diagnostics");
+    let header = "from sylva.http import Request, Response, Server, server\n\n";
+    let cases: &[(&str, &str, &[&str])] = &[
+        (
+            "print(server)\n",
+            "print server",
+            &["print", "server", "server.routes"],
+        ),
+        (
+            "def h(req: Request) -> Response:\n    print(req)\n    return Response(status=200, body=\"x\")\n",
+            "print Request",
+            &["print", "Request", "req.method"],
+        ),
+        (
+            "def h(req: Request) -> Response:\n    let r = Response(status=200, body=\"x\")\n    print(r)\n    return r\n",
+            "print Response",
+            &["print", "Response", "resp.status"],
+        ),
+        (
+            "def h(req: Request) -> Response:\n    let r = Response(status=200, body=\"x\")\n    print(f\"got {r}\")\n    return r\n",
+            "f-string Response",
+            &["f-string", "Response", "resp.status"],
+        ),
+        (
+            "let r = &server\nprint(1)\n",
+            "borrow server",
+            &["不能借用", "server"],
+        ),
+        (
+            "let r = &mut server\nprint(1)\n",
+            "mut borrow server",
+            &["不能借用", "server"],
+        ),
+        (
+            "def count(s: &Server) -> i64:\n    return 1\nprint(count(&server))\n",
+            "server ref arg",
+            &["不能借用", "server"],
+        ),
+    ];
+    for (body, label, expected) in cases {
+        let source = format!("{header}{body}");
+        let output = check_source(&project, &source);
+        assert!(
+            !output.status.success(),
+            "{label}: expected a compile-time diagnostic, got success:\n{source}"
+        );
+        let diagnostic = stderr(&output);
+        assert!(
+            !diagnostic.contains("内部错误") && !diagnostic.contains("后端编译器退出"),
+            "{label}: diagnostic must be user-facing, got:\n{diagnostic}"
+        );
+        for needle in *expected {
+            assert!(
+                diagnostic.contains(needle),
+                "{label}: expected `{needle}` in:\n{diagnostic}"
+            );
+        }
+    }
+    // `print(server)`/`print(req)` need a top-level program without the handler
+    // for the first case; the task-handle equivalents are platform-independent.
+    assert_check_fails(
+        &project,
+        "let t = spawn(1)\nprint(t)\n",
+        &["print", "Task[i64]", "await"],
+    );
+    assert_check_fails(
+        &project,
+        "let t = spawn(1)\nprint(f\"t={t}\")\n",
+        &["f-string", "Task[i64]", "await"],
+    );
+    // Printing values derived from handles stays valid.
+    assert_check_ok(
+        &project,
+        &format!(
+            "{header}def h(req: Request) -> Response:\n    let r = Response(status=201, body=\"xy\")\n    print(r.status, r.body, r.body_len)\n    return r\n"
+        ),
+    );
+    assert_check_ok(
+        &project,
+        "let t = spawn(2 + 2)\nprint(\"result\", await(t))\n",
+    );
+}
+
+#[test]
+fn head_error_responses_are_bodyless_and_reason_phrases_cover_common_statuses() {
+    // RFC 9110: a response to HEAD never contains a message body — this also
+    // holds for framework-generated 4xx/5xx pages produced before routing, and
+    // for handler responses that fail serialization. Content-Length keeps
+    // announcing the size of the equivalent GET error page.
+    let project = TempProject::new("head_errors");
+    let program = r#"
+from sylva.http import Request, Response, server
+
+def ok(req: Request) -> Response:
+    return Response(status=200, body="ok-body")
+
+def bad_status(req: Request) -> Response:
+    return Response(status=9999, body="never")
+
+server.route("GET", "/ok", ok)
+server.route("GET", "/bad", bad_status)
+let a = server.debug_exchange("HEAD /ok HTTP/1.1\r\nHost : x\r\n\r\n")
+let b = server.debug_exchange("GET /ok HTTP/1.1\r\nHost : x\r\n\r\n")
+let c = server.debug_exchange("HEAD /ok HTTP/1.2\r\nHost: x\r\n\r\n")
+let d = server.debug_exchange("HEAD /ok HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n")
+let e = server.debug_exchange("HEAD /ok HTTP/1.1\r\nConnection: close\r\n\r\n")
+let f = server.debug_exchange("HEAD /nope HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+let g = server.debug_exchange("HEAD /bad HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+let hh = server.debug_exchange("HEAD /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+print("<<<A>>>", a)
+print("<<<B>>>", b)
+print("<<<C>>>", c)
+print("<<<D>>>", d)
+print("<<<E>>>", e)
+print("<<<F>>>", f)
+print("<<<G>>>", g)
+print("<<<H>>>", hh)
+"#;
+    let out = run_ok(&project, program, "head_errors.exe");
+    let normalized = crlf(&out);
+    let section = |tag: &str| -> String {
+        let start = normalized
+            .find(&format!("<<<{tag}>>> "))
+            .unwrap_or_else(|| panic!("section {tag} missing in output:\n{out}"))
+            + format!("<<<{tag}>>> ").len();
+        let rest = &normalized[start..];
+        let end = rest.find("<<<").unwrap_or(rest.len());
+        rest[..end].trim_end_matches(['\r', '\n']).to_string()
+    };
+    let body_of = |response: &str| -> String {
+        match response.find("\r\n\r\n") {
+            Some(index) => response[index + 4..].to_string(),
+            None => String::new(),
+        }
+    };
+    // A: HEAD with malformed header -> 400 without message body.
+    let a = section("A");
+    assert!(a.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{a:?}");
+    assert!(a.contains("Content-Length: 16\r\n"), "{a:?}");
+    assert!(
+        body_of(&a).is_empty(),
+        "HEAD 400 must not carry a body: {a:?}"
+    );
+    // B: the equivalent GET still receives the error page body.
+    let b = section("B");
+    assert!(b.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{b:?}");
+    assert_eq!(body_of(&b), "400 Bad Request", "{b:?}");
+    // C: unsupported HTTP version on HEAD -> 505, no body.
+    let c = section("C");
+    assert!(
+        c.starts_with("HTTP/1.1 505 HTTP Version Not Supported\r\n"),
+        "{c:?}"
+    );
+    assert!(
+        body_of(&c).is_empty(),
+        "HEAD 505 must not carry a body: {c:?}"
+    );
+    // D: Transfer-Encoding -> 501, no body on HEAD.
+    let d = section("D");
+    assert!(d.starts_with("HTTP/1.1 501 Not Implemented\r\n"), "{d:?}");
+    assert!(
+        body_of(&d).is_empty(),
+        "HEAD 501 must not carry a body: {d:?}"
+    );
+    // E: missing Host -> 400, no body on HEAD.
+    let e = section("E");
+    assert!(e.starts_with("HTTP/1.1 400 Bad Request\r\n"), "{e:?}");
+    assert!(
+        body_of(&e).is_empty(),
+        "HEAD 400 must not carry a body: {e:?}"
+    );
+    // F: routed 404 on HEAD -> headers only.
+    let f = section("F");
+    assert!(f.starts_with("HTTP/1.1 404 Not Found\r\n"), "{f:?}");
+    assert!(f.contains("Content-Length: 14\r\n"), "{f:?}");
+    assert!(
+        body_of(&f).is_empty(),
+        "HEAD 404 must not carry a body: {f:?}"
+    );
+    // G: handler returns out-of-range status -> serialization fails -> 500 on
+    // HEAD is headers-only as well.
+    let g = section("G");
+    assert!(
+        g.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+        "{g:?}"
+    );
+    assert!(
+        body_of(&g).is_empty(),
+        "HEAD 500 must not carry a body: {g:?}"
+    );
+    // H: a successful HEAD keeps Content-Length of the GET body, no body.
+    let hh = section("H");
+    assert!(hh.starts_with("HTTP/1.1 200 OK\r\n"), "{hh:?}");
+    assert!(hh.contains("Content-Length: 7\r\n"), "{hh:?}");
+    assert!(
+        body_of(&hh).is_empty(),
+        "HEAD 200 must not carry a body: {hh:?}"
+    );
+}
+
+#[test]
+fn debug_exchange_returns_immediately_for_keep_alive_and_pipelined_requests() {
+    // `debug_exchange` runs against an EOF-terminated in-memory stream. A
+    // keep-alive response used to wait for the whole `server.timeout_ms` idle
+    // budget after the final (or only) request; with a large timeout that
+    // looked like a hang. The exchange must finish as soon as the buffered
+    // input is exhausted, and a second pipelined request in the same buffer
+    // must still be answered.
+    let program = r#"
+from sylva.http import Request, Response, server
+
+def ok(req: Request) -> Response:
+    return Response(status=200, body="ok-body")
+
+server.route("GET", "/ok", ok)
+server.timeout_ms = 600000
+let single = server.debug_exchange("GET /ok HTTP/1.1\r\nHost: x\r\n\r\n")
+let pipelined = server.debug_exchange("GET /ok HTTP/1.1\r\nHost: x\r\n\r\nGET /ok HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+let idle = server.debug_exchange("")
+print("<<<SINGLE>>>", single)
+print("<<<PIPE>>>", pipelined)
+print("<<<IDLE>>>", idle, "<<<END>>>")
+"#;
+    let project = TempProject::new("debug_keepalive");
+    let started = Instant::now();
+    let out = run_ok(&project, program, "debug_keepalive.exe");
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(20),
+        "debug_exchange must not wait for the 600 s idle timeout (took {elapsed:?})"
+    );
+    let normalized = crlf(&out);
+    assert!(
+        normalized.contains("Connection: keep-alive\r\n") && normalized.contains("ok-body"),
+        "{out}"
+    );
+    let single_start = normalized.find("<<<SINGLE>>> ").expect("single") + "<<<SINGLE>>> ".len();
+    let single_rest = &normalized[single_start..];
+    let single = &single_rest[..single_rest.find("<<<PIPE>>>").expect("pipe marker")];
+    assert_eq!(
+        single.matches("HTTP/1.1 200 OK").count(),
+        1,
+        "single keep-alive request answered exactly once:\n{single}"
+    );
+    assert!(single.contains("Connection: keep-alive\r\n"), "{single}");
+    assert!(
+        single.trim_end_matches(['\r', '\n']).ends_with("ok-body"),
+        "{single}"
+    );
+    let pipe_start = normalized.find("<<<PIPE>>> ").expect("pipe") + "<<<PIPE>>> ".len();
+    let pipe_rest = &normalized[pipe_start..];
+    let pipelined = &pipe_rest[..pipe_rest.find("<<<IDLE>>>").expect("idle marker")];
+    assert_eq!(
+        pipelined.matches("HTTP/1.1 200 OK").count(),
+        2,
+        "both pipelined requests answered:\n{pipelined}"
+    );
+    assert!(
+        pipelined.contains("Connection: keep-alive\r\n"),
+        "{pipelined}"
+    );
+    assert!(pipelined.contains("Connection: close\r\n"), "{pipelined}");
+    assert_eq!(pipelined.matches("ok-body").count(), 2, "{pipelined}");
+    // An empty input is a closed connection: no response and no idle wait.
+    assert!(
+        normalized.contains("<<<IDLE>>>  <<<END>>>") || normalized.contains("<<<IDLE>>> <<<END>>>"),
+        "{normalized:?}"
+    );
+}
+
+#[test]
+fn response_reason_phrases_cover_registered_status_codes() {
+    let program = r#"
+from sylva.http import Request, Response, server
+
+def respond(code: i64) -> Response:
+    return Response(status=code, body="B")
+
+def handler(req: Request) -> Response:
+    return respond(418)
+
+server.route("GET", "/tea", handler)
+let tea = server.debug_exchange("GET /tea HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+let created = server.debug_exchange("GET /x HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+print("<<<TEA>>>", tea)
+"#;
+    let _ = program;
+    // Drive the mapping through a single generic handler is not possible with
+    // static routes per status, so exercise a representative set of statuses
+    // returned by distinct handlers.
+    let mut source = String::from("from sylva.http import Request, Response, server\n\n");
+    let statuses: &[(&str, i64, &str)] = &[
+        ("ok", 200, "OK"),
+        ("created", 201, "Created"),
+        ("accepted", 202, "Accepted"),
+        ("non_authoritative", 203, "Non-Authoritative Information"),
+        ("no_content", 204, "No Content"),
+        ("reset", 205, "Reset Content"),
+        ("partial", 206, "Partial Content"),
+        ("multi_status", 207, "Multi-Status"),
+        ("multiple_choices", 300, "Multiple Choices"),
+        ("moved", 301, "Moved Permanently"),
+        ("found", 302, "Found"),
+        ("see_other", 303, "See Other"),
+        ("not_modified", 304, "Not Modified"),
+        ("temporary", 307, "Temporary Redirect"),
+        ("permanent", 308, "Permanent Redirect"),
+        ("bad_request", 400, "Bad Request"),
+        ("unauthorized", 401, "Unauthorized"),
+        ("payment", 402, "Payment Required"),
+        ("forbidden", 403, "Forbidden"),
+        ("not_found", 404, "Not Found"),
+        ("not_allowed", 405, "Method Not Allowed"),
+        ("not_acceptable", 406, "Not Acceptable"),
+        ("proxy_auth", 407, "Proxy Authentication Required"),
+        ("timeout", 408, "Request Timeout"),
+        ("conflict", 409, "Conflict"),
+        ("gone", 410, "Gone"),
+        ("length_required", 411, "Length Required"),
+        ("precondition", 412, "Precondition Failed"),
+        ("too_large", 413, "Payload Too Large"),
+        ("uri_too_long", 414, "URI Too Long"),
+        ("unsupported_media", 415, "Unsupported Media Type"),
+        ("range", 416, "Range Not Satisfiable"),
+        ("expectation", 417, "Expectation Failed"),
+        ("teapot", 418, "I'm a Teapot"),
+        ("misdirected", 421, "Misdirected Request"),
+        ("unprocessable", 422, "Unprocessable Entity"),
+        ("locked", 423, "Locked"),
+        ("failed_dependency", 424, "Failed Dependency"),
+        ("too_early", 425, "Too Early"),
+        ("upgrade", 426, "Upgrade Required"),
+        ("precondition_required", 428, "Precondition Required"),
+        ("too_many", 429, "Too Many Requests"),
+        ("header_large", 431, "Request Header Fields Too Large"),
+        ("legal", 451, "Unavailable For Legal Reasons"),
+        ("internal", 500, "Internal Server Error"),
+        ("not_implemented", 501, "Not Implemented"),
+        ("bad_gateway", 502, "Bad Gateway"),
+        ("unavailable", 503, "Service Unavailable"),
+        ("gateway_timeout", 504, "Gateway Timeout"),
+        ("version", 505, "HTTP Version Not Supported"),
+        ("variant", 506, "Variant Also Negotiates"),
+        ("storage", 507, "Insufficient Storage"),
+        ("loop", 508, "Loop Detected"),
+        ("not_extended", 510, "Not Extended"),
+        ("network_auth", 511, "Network Authentication Required"),
+    ];
+    for (name, code, _) in statuses {
+        source.push_str(&format!(
+            "def st_{name}(req: Request) -> Response:\n    return Response(status={code}, body=\"B\")\n\n"
+        ));
+    }
+    for (name, code, _) in statuses {
+        source.push_str(&format!("server.route(\"GET\", \"/{code}\", st_{name})\n"));
+    }
+    for (_, code, _) in statuses {
+        source.push_str(&format!(
+            "print(\"STATUS {code}:\", server.debug_exchange(\"GET /{code} HTTP/1.1\\r\\nHost: x\\r\\nConnection: close\\r\\n\\r\\n\"))\n"
+        ));
+    }
+    let project = TempProject::new("reason_phrases");
+    let out = run_ok(&project, &source, "reason_phrases.exe");
+    for (name, code, phrase) in statuses {
+        let marker = format!("STATUS {code}:");
+        let line_start = out
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing status {code} ({name}) in output:\n{out}"));
+        let status_line = out[line_start..]
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim_start_matches(&marker)
+            .trim();
+        assert_eq!(
+            status_line,
+            format!("HTTP/1.1 {code} {phrase}"),
+            "unexpected reason phrase for {code} ({name})"
+        );
+    }
+}
+
+#[test]
+fn handler_returned_interim_1xx_status_is_rejected_and_mapped_to_500() {
+    // RFC 9110: 1xx statuses are interim responses, not final results. The
+    // runtime itself emits `100 Continue` when `Expect: 100-continue` is used;
+    // a handler returning 100/101/102/103 must not leave a client waiting for a
+    // final response. Such responses are treated as invalid and become 500.
+    let program = r#"
+from sylva.http import Request, Response, server
+
+def make(code: i64) -> Response:
+    return Response(status=code, body="interim")
+
+def h100(req: Request) -> Response:
+    return make(100)
+
+def h101(req: Request) -> Response:
+    return make(101)
+
+def h102(req: Request) -> Response:
+    return make(102)
+
+def h103(req: Request) -> Response:
+    return make(103)
+
+def final_204(req: Request) -> Response:
+    return Response(status=204, body="")
+
+def final_304(req: Request) -> Response:
+    return Response(status=304, body="ignored")
+
+server.route("GET", "/100", h100)
+server.route("GET", "/101", h101)
+server.route("GET", "/102", h102)
+server.route("GET", "/103", h103)
+server.route("GET", "/204", final_204)
+server.route("GET", "/304", final_304)
+print("<<<100>>>", server.debug_exchange("GET /100 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+print("<<<101>>>", server.debug_exchange("GET /101 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+print("<<<102>>>", server.debug_exchange("GET /102 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+print("<<<103>>>", server.debug_exchange("GET /103 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+print("<<<204>>>", server.debug_exchange("GET /204 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+print("<<<304>>>", server.debug_exchange("GET /304 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"))
+"#;
+    let project = TempProject::new("interim_status");
+    let (out, ok, err) = run_source(&project, program, "interim_status.exe");
+    assert!(
+        ok,
+        "handler 1xx responses are isolated as 500, the program itself succeeds:\nstdout:\n{out}\nstderr:\n{err}"
+    );
+    let normalized = crlf(&out);
+    for code in [100, 101, 102, 103] {
+        let marker = format!("<<<{code}>>> ");
+        let start = normalized
+            .find(&marker)
+            .unwrap_or_else(|| panic!("section {code} missing:\n{out}"))
+            + marker.len();
+        let rest = &normalized[start..];
+        let end = rest.find("<<<").unwrap_or(rest.len());
+        let section = &rest[..end];
+        assert!(
+            section.starts_with("HTTP/1.1 500 Internal Server Error\r\n"),
+            "handler status {code} must become 500, got:\n{section}"
+        );
+        assert!(
+            section.contains("Connection: close\r\n"),
+            "invalid response must close the connection:\n{section}"
+        );
+        assert!(
+            !section.contains("interim"),
+            "the handler body must not be sent with the 500:\n{section}"
+        );
+        let needle = format!("不能返回 1xx 临时状态码 {code}");
+        assert!(
+            err.contains(&needle),
+            "expected diagnostic `{needle}` in stderr:\n{err}"
+        );
+    }
+    // 204 and 304 remain valid bodyless final statuses.
+    for (code, status) in [(204, "204 No Content"), (304, "304 Not Modified")] {
+        let marker = format!("<<<{code}>>> ");
+        let start = normalized.find(&marker).expect("final section") + marker.len();
+        let rest = &normalized[start..];
+        let end = rest.find("<<<").unwrap_or(rest.len());
+        let section = &rest[..end];
+        assert!(
+            section.starts_with(&format!("HTTP/1.1 {status}\r\n")),
+            "{section}"
+        );
+        assert!(!section.contains("Content-Length"), "{section}");
+        assert!(
+            !section.contains("interim") && !section.contains("ignored"),
+            "{section}"
+        );
+    }
+    // A real `Expect: 100-continue` request still gets the interim 100 followed
+    // by the handler's final response.
+    let expect_program = r#"
+from sylva.http import Request, Response, server
+
+def echo(req: Request) -> Response:
+    return Response(status=200, body=req.body)
+
+server.route("POST", "/echo", echo)
+print(server.debug_exchange("POST /echo HTTP/1.1\r\nHost: x\r\nExpect: 100-continue\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"))
+"#;
+    let expect_out = run_ok(&project, expect_program, "expect_continue.exe");
+    let expect_norm = crlf(&expect_out);
+    let first = expect_norm
+        .find("HTTP/1.1 100 Continue\r\n\r\n")
+        .expect("interim 100 Continue");
+    let after = &expect_norm[first + "HTTP/1.1 100 Continue\r\n\r\n".len()..];
+    assert!(after.contains("HTTP/1.1 200 OK\r\n"), "{expect_out}");
+    assert!(
+        after.trim_end_matches(['\r', '\n']).ends_with("ok"),
+        "{expect_out}"
+    );
+}
+
+#[test]
+fn print_and_fstring_evaluate_arguments_and_interpolations_left_to_right() {
+    // `print` arguments and f-string interpolations are evaluated strictly
+    // left to right (docs/language.md §3). Awaited tasks used to be evaluated
+    // lazily inside the single `format!` call, which started the second task
+    // before the first had finished, and a tensor interpolation could reorder
+    // side effects relative to later arguments.
+    let program = r#"
+def step(tag: string, v: i64) -> i64:
+    print("step", tag)
+    yield_now()
+    return v
+
+let a = spawn(step("A", 1))
+let b = spawn(step("B", 2))
+print("joined", f"{await(a)}-{await(b)}")
+"#;
+    let project = TempProject::new("eval_order");
+    let out = run_ok(&project, program, "eval_order.exe");
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|line| !line.starts_with("已生成"))
+        .collect();
+    assert_eq!(
+        lines,
+        ["step A", "step B", "joined 1-2"],
+        "the first await must finish task A before the second await resumes task B:\n{out}"
+    );
+
+    let side_effects = r#"
+def side(tag: string, v: i64) -> i64:
+    print("side", tag)
+    return v
+
+print("plain:", side("one", 1), side("two", 2), side("three", 3))
+print(f"interp: {side('x', 10)} {side('y', 20)} {side('z', 30)}")
+let t = spawn(side("task", 100))
+print("mixed:", side("before", 1), await(t), side("after", 2))
+print(f"mixed-f: {side('p', 1)} {await(spawn(side('inner', 7)))} {side('q', 2)}")
+"#;
+    let out = run_ok(&project, side_effects, "eval_order_side.exe");
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|line| !line.starts_with("已生成"))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "side one",
+            "side two",
+            "side three",
+            "plain: 1 2 3",
+            "side x",
+            "side y",
+            "side z",
+            "interp: 10 20 30",
+            "side before",
+            "side task",
+            "side after",
+            "mixed: 1 100 2",
+            "side p",
+            "side inner",
+            "side q",
+            "mixed-f: 1 7 2",
+        ],
+        "side effects must follow source order:\n{out}"
+    );
+
+    // A tensor shown before a later argument that mutates it through a user
+    // function is printed as the value at that point (snapshot), while a
+    // tensor with no later mutating call is displayed without cloning.
+    let tensors = r#"
+def mutate(x: &mut Tensor[f32, (2)]) -> i64:
+    *x = [9, 9]
+    return 7
+
+let v: Tensor[f32, (2)] = [1, 2]
+print(f"v={v} m={mutate(&mut v)}")
+print("after:", v)
+let w: Tensor[f32, (2)] = [3, 4]
+print("before", w, "mutated", mutate(&mut w))
+print("after:", w)
+"#;
+    let out = run_ok(&project, tensors, "eval_order_tensor.exe");
+    let compact: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(compact.contains("v=tensor<f32, (2)> [1, 2] m=7"), "{out}");
+    assert!(compact.contains("after: tensor<f32, (2)> [9, 9]"), "{out}");
+    assert!(
+        compact.contains("before tensor<f32, (2)> [3, 4] mutated 7"),
+        "{out}"
+    );
+    assert_eq!(compact.matches("[9, 9]").count(), 2, "{out}");
+
+    // `return await(void_task)` in a void function waits for the task and then
+    // returns; any other returned value in a void function stays rejected.
+    let void_return = r#"
+def work(tag: string) -> void:
+    print("working", tag)
+    yield_now()
+    return
+
+def join_void(t: Task[void]) -> void:
+    print("join start")
+    return await(t)
+
+let t = spawn(work("a"))
+join_void(t)
+print("after join")
+"#;
+    let out = run_ok(&project, void_return, "void_return.exe");
+    let lines: Vec<&str> = out
+        .lines()
+        .filter(|line| !line.starts_with("已生成"))
+        .collect();
+    assert_eq!(lines, ["join start", "working a", "after join"], "{out}");
+    assert_check_fails(
+        &project,
+        "def f() -> void:\n    return 5\n",
+        &["void 函数不能返回值"],
+    );
+    assert_check_fails(
+        &project,
+        "def g() -> i64:\n    return 1\ndef f(t: Task[i64]) -> void:\n    return await(t)\n",
+        &["void 函数不能返回值"],
+    );
+}
+
+#[test]
+fn cli_rejects_unknown_commands_and_extra_options_before_touching_files() {
+    let project = TempProject::new("cli_edges");
+    let ok_source = project.source("print(1)\n");
+    let missing = project.0.join("does_not_exist.syl");
+
+    let unknown = sylva(&["frobnicate", path_text(&missing)]);
+    assert!(!unknown.status.success());
+    let message = stderr(&unknown);
+    assert!(
+        message.contains("未知命令") && message.contains("frobnicate"),
+        "{message}"
+    );
+    assert!(
+        !message.contains("无法读取"),
+        "unknown command must not be reported as a file error: {message}"
+    );
+
+    let version_extra = sylva(&["--version", "extra"]);
+    assert!(!version_extra.status.success());
+    assert!(
+        stderr(&version_extra).contains("不接受参数"),
+        "{}",
+        stderr(&version_extra)
+    );
+
+    let help_extra = sylva(&["--help", "extra"]);
+    assert!(!help_extra.status.success());
+    assert!(
+        stderr(&help_extra).contains("不接受参数"),
+        "{}",
+        stderr(&help_extra)
+    );
+
+    let missing_arg = sylva(&["check"]);
+    assert!(!missing_arg.status.success());
+    let message = stderr(&missing_arg);
+    assert!(
+        message.contains("缺少 .syl 源文件") && message.contains("sylva check"),
+        "{message}"
+    );
+
+    let check_ok = sylva(&["check", path_text(&ok_source)]);
+    assert_success(&check_ok);
+    // `run` still rejects `--emit-c` explicitly.
+    let bad_run = sylva(&["run", path_text(&ok_source), "--emit-c"]);
+    assert!(!bad_run.status.success());
+    assert!(
+        stderr(&bad_run).contains("--emit-c"),
+        "{}",
+        stderr(&bad_run)
+    );
+}
