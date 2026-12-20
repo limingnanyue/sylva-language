@@ -182,8 +182,8 @@ struct SvLinuxStart {
 }
 
 #[cfg(not(windows))]
-extern "C" fn sv_linux_entry(hi: u32, lo: u32) {
-    let raw = ((hi as usize) << 32) | (lo as usize);
+extern "C" fn sv_linux_entry(hi: u64, lo: u64) {
+    let raw = ((hi as usize) << 32) | ((lo as usize) & 0xffff_ffff);
     let start = unsafe { Box::from_raw(raw as *mut SvLinuxStart) };
     unsafe { (start.entry)(start.data) };
     super::sv_fail("Sylva task runtime error: 协程入口意外返回");
@@ -201,9 +201,7 @@ unsafe fn sv_os_create(
     }
     #[cfg(not(windows))]
     {
-        if core::mem::size_of::<SvUContext>() < 968 {
-            super::sv_fail("Sylva task runtime error: SV_BOOTSTRAP_DIAG(1); context struct too small");
-        }
+
         let ctx_layout = core::alloc::Layout::new::<SvUContext>();
         let ctx = alloc::alloc::alloc_zeroed(ctx_layout) as *mut SvUContext;
         if ctx.is_null() {
@@ -233,14 +231,12 @@ unsafe fn sv_os_create(
         // parameters; the ABI passes `argc` 32-bit values in registers, so the
         // two-argument entry casts to the no-argument function-pointer type.
         let entry_fn: extern "C" fn() =
-            core::mem::transmute::<extern "C" fn(u32, u32), extern "C" fn()>(sv_linux_entry);
-        {
-            let probe: u32 = 0x5A5A_A5A5;
-            super::sv_eprintln(&format!("SV_BOOTSTRAP_DIAG(2) makecontext uctx={:p} stack={:p} start={:x}", ctx, stack, start));
-            makecontext(ctx, entry_fn, 2, (start >> 32) as u32, start as u32);
-            let _ = probe;
-            super::sv_eprintln("SV_BOOTSTRAP_DIAG(3) makecontext returned");
-        }
+            core::mem::transmute::<extern "C" fn(u64, u64), extern "C" fn()>(sv_linux_entry);
+        // glibc's x86_64 `makecontext` reads every variadic argument as a full
+        // 64-bit `greg_t` (`va_arg(ap, greg_t)`). Passing `u32` values leaves
+        // the upper halves of `%rdx`/`%rcx` undefined, so the reconstructed
+        // pointer would be garbage; pass `u64` values instead.
+        makecontext(ctx, entry_fn, 2, (start >> 32) as u64, (start & 0xffff_ffff) as u64);
         // The token of a Linux task is the opaque pointer to its wrapper.
         task as SvToken
     }
@@ -472,7 +468,7 @@ pub(crate) fn sv_sleep_ms(ms: i64) {
         return;
     }
     let deadline = sv_now_ms().saturating_add(ms as u64);
-    super::sv_eprintln("SV_BOOTSTRAP_DIAG(8) sleep entering");
+
     loop {
         let now = sv_now_ms();
         if now >= deadline {
@@ -526,7 +522,6 @@ pub(crate) fn sv_task_run_one() -> bool {
     let Some((id, handle)) = sv_task_next_ready() else {
         return false;
     };
-    super::sv_eprintln(&format!("SV_BOOTSTRAP_DIAG(4) run_one about to resume id={id} handle={:p}", handle));
     let caller_running = {
         let sched = sv_task_rt_state();
         // The context that is executing this call becomes the driver: either
@@ -538,7 +533,6 @@ pub(crate) fn sv_task_run_one() -> bool {
         caller
     };
     unsafe { sv_os_resume(caller_running, handle) };
-    super::sv_eprintln(&format!("SV_BOOTSTRAP_DIAG(5) resumed back from id={id}"));
     let finished = {
         let sched = sv_task_rt_state();
         sched.drivers.pop();
